@@ -146,6 +146,10 @@ class FamilyRAG:
         # R2 近重复/疑似纠错阈值（bge 实测：无关对<0.45、同主题不同值对 0.68~0.85，
         # 故 0.78 能抓近重复/纠错且不误伤无关事实；仍可能把同主题不同事实标为"待核"，属低精 review 信号）
         self.conflict_dup_sim = float(cfg.get("conflict_dup_sim", 0.78))
+        # 矛盾自动消解（可选）：检测后按策略自动打决议标记。默认 off（保持只标记不仲裁的零 token 行为）；
+        # 开启 keep_both/merge/override 时检测即自动决议，但保留 conflict=True 以维持可观测性。
+        # 零 token：仅本地标记，不调 LLM、不静默覆盖（override=软淘汰对端，不删、可回退）。
+        self.conflict_auto_resolve = (cfg.get("conflict_auto_resolve") or "off")
         self.extract_llm_block = (
             ext.get("llm")
             or (config.get("selected_module", {}) or {}).get("LLM")
@@ -446,6 +450,31 @@ class FamilyRAG:
                                 cw = set(ef.get("conflict_with", []) or [])
                                 cw.add(fid)
                                 ef["conflict_with"] = list(cw)
+                        # 矛盾自动消解（可选）：检测后按策略立刻打决议标记；仍保留 conflict=True 以维持可观测性。
+                        auto = (self.conflict_auto_resolve or "off").lower()
+                        if auto in ("keep_both", "merge", "override"):
+                            fact["resolved"] = True
+                            fact["resolution"] = "auto_" + auto
+                            fact["resolved_by"] = "auto"
+                            fact["resolved_at"] = now
+                            if auto == "override":
+                                for cid in conflicts:
+                                    efa = next((x for x in facts if x.get("id") == cid), None)
+                                    if efa is not None:
+                                        efa["active"] = False
+                                        efa["superseded_by"] = fid
+                                        efa["resolved"] = True
+                                        efa["resolution"] = "auto_" + auto
+                                        efa["resolved_by"] = "auto"
+                                        efa["resolved_at"] = now
+                            else:
+                                for cid in conflicts:
+                                    efa = next((x for x in facts if x.get("id") == cid), None)
+                                    if efa is not None:
+                                        efa["resolved"] = True
+                                        efa["resolution"] = "auto_" + auto
+                                        efa["resolved_by"] = "auto"
+                                        efa["resolved_at"] = now
                         try:
                             METRICS.inc(
                                 "fuguoai_family_rag_conflict_total",

@@ -10,6 +10,8 @@
 - DELETE /api/v1/family-knowledge/{device_id}           删除一条（query: fact_id）
 - DELETE /api/v1/family-knowledge/{device_id}/all      清空全部（body: {"confirm":"YES"}）
 - GET    /api/v1/family-knowledge/{device_id}/schema    类别元数据（前端渲染录入表单用）
+- GET    /api/v1/family-knowledge/{device_id}/conflicts 列出潜在矛盾分组（去重双向对，含双方 clean fact）
+- POST   /api/v1/family-knowledge/{device_id}/resolve   处置一条矛盾（body: fact_id 必填, strategy=keep_both|merge|override, resolver?）
 
 设计要点
 --------
@@ -227,6 +229,72 @@ async def handle_schema(request):
     }))
 
 
+async def handle_conflicts(request):
+    """GET /api/v1/family-knowledge/{device_id}/conflicts —— 列出潜在矛盾分组（去重双向对）。
+
+    返回 {"conflicts":[{"pair":[id_a,id_b],"facts":[clean_a,clean_b]}, ...]}；
+    facts 含 conflict/resolved/resolution 等字段，供管理界面复核。零 token。
+    """
+    err, did = _resolve(request, request.match_info["device_id"])
+    if err:
+        return err
+    store, e = _store_or_err()
+    if e:
+        return e
+    _inc_api("GET_CONFLICTS", did)
+    try:
+        groups = store.get_conflicts(did)
+    except Exception as ex:
+        logger.error(f"家庭知识矛盾查询失败 device={did}: {ex}")
+        return _err(500, "查询失败")
+    return _add_cors(request, _ok({
+        "device_id": did,
+        "conflicts": groups,
+    }))
+
+
+async def handle_resolve(request):
+    """POST /api/v1/family-knowledge/{device_id}/resolve —— 人工/自动处置一条矛盾（零 token，不静默删/覆盖）。
+
+    body: {"fact_id":str(必填), "strategy":keep_both|merge|override(默认 keep_both), "resolver":str(默认 human)}
+    """
+    err, did = _resolve(request, request.match_info["device_id"])
+    if err:
+        return err
+    store, e = _store_or_err()
+    if e:
+        return e
+    if not store.enabled:
+        return _err(503, "FamilyRAG 未启用")
+    try:
+        body = await request.json()
+    except Exception:
+        return _err(400, "请求体须为 JSON")
+    if not isinstance(body, dict):
+        return _err(400, "请求体须为对象")
+    fact_id = body.get("fact_id")
+    if not isinstance(fact_id, str) or not fact_id.strip():
+        return _err(400, "fact_id 必填")
+    strategy = body.get("strategy") or "keep_both"
+    if strategy not in ("keep_both", "merge", "override"):
+        return _err(400, "strategy 须为 keep_both|merge|override")
+    resolver = body.get("resolver") or "human"
+    try:
+        ok = store.resolve_conflict(did, fact_id.strip(), strategy, resolver)
+    except Exception as ex:
+        logger.error(f"家庭知识矛盾处置失败 device={did}: {ex}")
+        return _err(500, "处置失败")
+    if not ok:
+        return _err(404, "该家庭知识不存在或无冲突可处置")
+    _inc_api("RESOLVE", did)
+    return _add_cors(request, _ok({
+        "device_id": did,
+        "fact_id": fact_id.strip(),
+        "strategy": strategy,
+        "resolved": True,
+    }))
+
+
 async def handle_options(request):
     return _add_cors(request, web.Response(status=204))
 
@@ -238,6 +306,10 @@ def register(app):
     app.router.add_delete("/api/v1/family-knowledge/{device_id}", handle_delete)
     app.router.add_delete("/api/v1/family-knowledge/{device_id}/all", handle_clear)
     app.router.add_get("/api/v1/family-knowledge/{device_id}/schema", handle_schema)
+    app.router.add_get("/api/v1/family-knowledge/{device_id}/conflicts", handle_conflicts)
+    app.router.add_post("/api/v1/family-knowledge/{device_id}/resolve", handle_resolve)
     app.router.add_options("/api/v1/family-knowledge/{device_id}", handle_options)
     app.router.add_options("/api/v1/family-knowledge/{device_id}/all", handle_options)
     app.router.add_options("/api/v1/family-knowledge/{device_id}/schema", handle_options)
+    app.router.add_options("/api/v1/family-knowledge/{device_id}/conflicts", handle_options)
+    app.router.add_options("/api/v1/family-knowledge/{device_id}/resolve", handle_options)

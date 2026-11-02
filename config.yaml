@@ -550,8 +550,9 @@ FamilyRAG:
   conflict_detect: true      # 关闭则退化成原 upsert 行为
   conflict_sim: 0.55         # R1 触发比对下限（与既有事实相似才进入矛盾判定）
   conflict_dup_sim: 0.78     # R2 近重复/疑似纠错阈值（bge 实测无关对<0.45、同主题不同值对 0.68~0.85）
-  # 矛盾处置：默认只标记不仲裁（零 token）。观测用 get_conflicts()，人工处置用
-  # resolve_conflict(strategy=keep_both|merge|override)。override=软淘汰对端(active=False,不删,可回退)。
+  conflict_auto_resolve: off  # 自动消解：off=只标记人工处置；keep_both/merge/override=检测即按策略标 resolved（保留 conflict=True 维持可观测，零 token）
+  # 矛盾处置：默认只标记不仲裁（零 token）。观测用 GET .../conflicts，人工处置用
+  # POST .../resolve(strategy=keep_both|merge|override)。override=软淘汰对端(active=False,不删,可回退)。
   embedding:
     type: local-st         # 本地 bge-small-zh-v1.5 真语义（离线隐私）
 
