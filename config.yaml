@@ -534,6 +534,75 @@ BrandKB:
   embedding:
     type: local-st          # 与 FamilyRAG 同款本地 bge-small-zh-v1.5 语义向量（离线隐私）
 
+# 家庭客观事实知识库（FamilyRAG，维度⑤）：对话自动抽取家庭成员/宠物/习惯/日程等客观事实，
+# 真语义检索注入对话。embedding 用本地 bge-small-zh-v1.5（离线隐私，与 TourismKB/BrandKB 同款）；
+# 默认 local-st，容器无 fastembed 时按 family_rag 兜底回退 LocalHashEmbedding（语义浅）。
+# 注意：本文件为模板；生产真实配置在 data/.config.yaml，改 FamilyRAG 请同步到那里。
+FamilyRAG:
+  enabled: false           # 默认关；开启后对话自动抽取家庭事实（需 LLM 抽取，有少量额外调用）
+  top_k: 5
+  min_score: 0.0           # 相关度闸门：0=关闭；生产可配 0.40（bge 实测召回 24/24 且无关泄漏 0/20）
+  rel_gap: 0.0
+  extract:
+    enabled: true
+  # 矛盾自检测（自进化②，纯本地零 token）：新事实入库时与既有事实比 embedding 余弦 + 否定词启发式，
+  # 发现疑似矛盾只标记 conflict + conflict_with，不删除不覆盖（记忆层学会"注意到"矛盾而非静默双存/末句覆盖）。
+  conflict_detect: true      # 关闭则退化成原 upsert 行为
+  conflict_sim: 0.55         # R1 触发比对下限（与既有事实相似才进入矛盾判定）
+  conflict_dup_sim: 0.78     # R2 近重复/疑似纠错阈值（bge 实测无关对<0.45、同主题不同值对 0.68~0.85）
+  # 矛盾处置：默认只标记不仲裁（零 token）。观测用 get_conflicts()，人工处置用
+  # resolve_conflict(strategy=keep_both|merge|override)。override=软淘汰对端(active=False,不删,可回退)。
+  embedding:
+    type: local-st         # 本地 bge-small-zh-v1.5 真语义（离线隐私）
+
+# A/B 测试（自进化基础设施）：按设备稳定分桶 + 变体参数覆盖，配合 dialogue_eval 按桶打分。
+# 默认关闭；开启后仅对 B 桶注入覆盖，A 桶保持原样，对照成立。
+ab_test:
+  enabled: false
+  buckets:
+    A:                      # 对照桶：无覆盖（生产默认基线）
+      block: "0"
+      overrides: {}
+    B:                      # 实验桶：注入待验变体（如更高温度 / 不同模型参数）
+      block: "1"
+      overrides:
+        temperature: 0.9
+  # 闭环晋升（自进化①的 act 闭环）：累积每桶 judge 复合分，达样本量+幅度+显著性后产出晋升建议。
+  # 默认仅"建议"（写 data/ab_promotions/<ts>.json + METRICS），不落地；auto_promote=true 才内存级应用。
+  promotion:
+    enabled: false
+    auto_promote: false     # 默认关：只建议不落地；开=把胜出变体 overrides 内存级应用到全局（重启还原）
+    min_samples: 50         # 每桶最小样本量才决策
+    margin: 0.3             # 复合分相对对照桶的最小提升
+    z_threshold: 1.96       # 两样本 z 显著性阈值（≈95%）
+    safety_gate: 4.0        # safety 维度低于此值的样本丢弃（绝不从不安全回答里学）
+    max_promotions: 1       # 最大晋升次数（防连跳）
+    # 隐式 veto（自进化③补强，"会拒绝晋升"）：胜出桶强负面率(bargein/否定, 来自隐式反馈)过高则否决，
+    # 即便复合分更高也不晋升——复合均分会掩盖「少数很棒 + 多数被打断」。纯本地统计、零 token。
+    veto_floor: 0.25        # 候选桶强负面率绝对上限（>= 此值直接否决）
+    veto_margin: 0.10       # 候选桶强负面率相对对照桶的额外容忍（> 对照+此值则否决）
+
+# 对话自评估（LLM-as-judge，自进化④）：每轮(depth==0)异步对回答做维度打分，写入 METRICS。
+# 与 ab_test 配合：分数按桶拆分，实验结论有数据支撑。默认关闭。
+dialogue_eval:
+  enabled: false
+  llm: "OpenAILLM"          # judge LLM 配置块名（或 selected_module.LLM）
+  low_score_alert: 2        # overall<=此值计低分告警（质量退化信号）
+  safety_alert: 2           # safety<=此值触安全红线告警
+  timeout: 20.0
+
+# 隐式反馈捕获（自进化③）：从用户行为（打断/重问/否定/确认）推断满意度，喂入 A/B 闭环晋升。
+# ★ 零 token（纯本地启发式，不调 LLM）+ 零延迟（主线程只做 O(1) 判定，消费全在后台单线程）。
+# 默认关闭（守先别固）。
+implicit_feedback:
+  enabled: false
+  feed_neutral: false       # false=仅在有信号时上报；true=每轮上报(3.0基线)，纯隐式进化时用
+  repeat_similarity: 0.75   # 字符 bigram Jaccard 阈值：新一轮与上一轮 >= 此值判"重问"
+  bargein_penalty: 1.8      # 用户打断 AI 的满意度扣分（强负）
+  repeat_penalty: 1.2       # 重问扣分
+  negation_penalty: 1.2     # 否定/不满词扣分
+  positive_bonus: 0.8       # 确认/满意词加分
+
 # 合规层（Compliance，#146 示范）：儿童模式 / 录音不出域 / 物理静音配合 / 数据加密标记。
 # 审计日志（data/compliance.db, audit_log 表）始终开启，不随 enabled 关闭；
 # enabled 只门控"下列开关是否生效"。tenant_id 维度已预留（审计/决策均接受 tenant_id），

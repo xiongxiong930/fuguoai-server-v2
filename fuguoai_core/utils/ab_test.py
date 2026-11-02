@@ -67,6 +67,9 @@ class ABTest:
             else:
                 self.buckets[name] = {"block": None, "overrides": {}}
         self._names = list(self.buckets.keys()) or ["A"]
+        # 内存级晋升 overrides（自进化①闭环）：auto_promote 时由 ABPromotion 注入，
+        # 作为全局默认应用到所有设备；重启即还原，绝不改磁盘配置（守先别固）。
+        self._promoted_overrides = {}
 
     def bucket_for(self, device_id):
         """稳定分桶：相同 device_id 永远返回相同桶。"""
@@ -83,8 +86,15 @@ class ABTest:
         spec = self.buckets.get(name, {})
         return (name, spec.get("overrides", {}) or {})
 
+    def set_promoted_overrides(self, overrides):
+        """内存级晋升：把胜出变体的 overrides 设为全局默认（重启即还原，不改磁盘配置）。"""
+        self._promoted_overrides = dict(overrides or {})
+
     def wrap(self, device_id, llm):
-        """按桶包装 self.llm；无覆盖则原样返回。每次分桶都计入 METRICS。"""
+        """按桶包装 self.llm；无覆盖则原样返回。每次分桶都计入 METRICS。
+
+        若已内存级晋升（auto_promote），胜出变体的 overrides 作为全局默认叠加到所有设备。
+        """
         if not self.enabled or not llm:
             return llm
         name, overrides = self.resolve(device_id)
@@ -93,8 +103,11 @@ class ABTest:
             labels={"bucket": name},
             help_text="A/B 分桶分配计数",
         )
-        if overrides:
-            return ABTestLLMWrapper(llm, overrides)
+        merged = dict(overrides or {})
+        if self._promoted_overrides:
+            merged.update(self._promoted_overrides)
+        if merged:
+            return ABTestLLMWrapper(llm, merged)
         return llm
 
 

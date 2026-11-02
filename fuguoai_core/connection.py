@@ -212,6 +212,9 @@ class ConnectionHandler:
         self.sample_rate = 24000
 
         self.client_abort = False
+        # 隐式反馈（自进化③）：上一轮用户问题（判重问）+ 待结算的打断负向信号
+        self._implicit_prev_query = None
+        self._implicit_pending_bargein = False
         self.client_is_speaking = False
         self._usage_chars = 0
         self._usage_turns = 0
@@ -333,6 +336,23 @@ class ConnectionHandler:
                 self.logger.bind(tag=TAG).warning(
                     f"应用设备配置覆盖层异常(已忽略): {_ov_err}"
                 )
+
+            # AEC 设备指纹建档（自进化①）：device_id 已知后加载上一轮稳态收敛量，
+            # 立刻把 barge-in 闸门置 ready，免去冷启动预热。仅读写收敛态字段，不碰音频管线。
+            try:
+                from fuguoai_core.utils.aec_fingerprint import (
+                    enabled as _aec_fp_enabled,
+                    load as _aec_fp_load,
+                    apply_to_conn as _aec_fp_apply,
+                )
+                if self.device_id and _aec_fp_enabled(self.config):
+                    _fp = _aec_fp_load(self.device_id, self.config)
+                    if _fp and _aec_fp_apply(self, _fp):
+                        self.logger.bind(tag=TAG).info(
+                            f"[AEC-FP] 加载设备指纹(已就绪) device={self.device_id}"
+                        )
+            except Exception as _fp_err:
+                self.logger.bind(tag=TAG).warning(f"[AEC-FP] 加载异常(已忽略): {_fp_err}")
 
             # 用量计量 — 会话开始
             if self.device_id:
@@ -469,6 +489,19 @@ class ConnectionHandler:
                 await set_online_async(self.device_id, 0)
             except Exception as _db_err:
                 self.logger.bind(tag=TAG).warning(f"离线状态落库失败(已忽略): {_db_err}")
+            # AEC 设备指纹建档（自进化①）：连接关闭时保存本轮稳态收敛量（best-effort）。
+            try:
+                from fuguoai_core.utils.aec_fingerprint import (
+                    enabled as _aec_fp_enabled,
+                    extract_from_conn as _aec_fp_extract,
+                    save as _aec_fp_save,
+                )
+                if self.device_id and _aec_fp_enabled(self.config):
+                    _aec_fp_save(
+                        self.device_id, _aec_fp_extract(self), self.config
+                    )
+            except Exception as _fp_err:
+                self.logger.bind(tag=TAG).warning(f"[AEC-FP] 保存异常(已忽略): {_fp_err}")
         try:
             # 守护线程1：独立生成标题（不依赖记忆模型）
             if self.session_id:
@@ -1459,6 +1492,13 @@ class ConnectionHandler:
 
         # 为最顶层时新建会话 ID 和发送 FIRST 请求
         if depth == 0:
+            # 隐式反馈（自进化③）：用本轮用户行为结算**上一轮回答**的满意度，
+            # 喂入 A/B 闭环晋升引擎（默认关闭；全异常吞掉，绝不阻塞主对话）。
+            try:
+                from fuguoai_core.utils.implicit_feedback import on_new_user_turn
+                on_new_user_turn(self, query, self.config)
+            except Exception:
+                pass
             current_sentence_id = str(uuid.uuid4().hex)
             self.sentence_id = current_sentence_id
             self.dialogue.put(Message(role="user", content=query))

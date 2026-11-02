@@ -29,6 +29,14 @@ async def handleAbortMessage(conn: "ConnectionHandler", from_bargein: bool = Fal
     # 设置成打断状态，会自动打断llm、tts任务
     conn.close_after_chat = False
     conn.client_abort = True
+    # 隐式反馈（自进化③）：真人插话打断 = 强负面用户信号，标记待结算（下一轮 chat 消费）。
+    # 仅 from_bargein（真人插话）计入；设备 legacy abort / 按键不算满意度信号。全异常吞掉。
+    if from_bargein:
+        try:
+            from fuguoai_core.utils.implicit_feedback import record_bargein
+            record_bargein(conn)
+        except Exception:
+            pass
     conn.clear_queues()
     # ② 加固：clear_queues 的 reset() 只清队列、不取消后台发送任务（旧任务会挂起在
     #   queue_has_data_event.wait 不退出），这里显式 stop_sending() 取消任务，确保

@@ -206,6 +206,13 @@ class DialogueEval:
                 )
         except Exception:
             pass
+        # 自进化①闭环：把 judge 分数喂给 A/B 晋升引擎（消费分数、决策晋升）。
+        # 全异常吞掉，绝不因晋升逻辑影响评估主流程。
+        try:
+            from fuguoai_core.utils.ab_promotion import get_ab_promotion
+            get_ab_promotion(config).observe(bucket, score)
+        except Exception:
+            pass
         logger.bind(tag=TAG).debug(f"judge score={score} bucket={bucket} device={device_id}")
         return score
 

@@ -55,6 +55,25 @@ AI回答：{assistant}
 输出："""
 
 
+# 否定标记（保守集：只收录语义明确的否定前缀，避免"不想/不要"误判为事实否定）
+_NEG_MARKERS = ("不", "没", "没有", "无", "非", "并非", "不再", "没在", "没用")
+
+
+def _has_neg(text):
+    t = text or ""
+    return any(m in t for m in _NEG_MARKERS)
+
+
+def _cosine(a, b):
+    a = np.asarray(a, dtype=np.float32)
+    b = np.asarray(b, dtype=np.float32)
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    if na == 0 or nb == 0:
+        return 0.0
+    return float(np.dot(a, b) / (na * nb))
+
+
 def _parse_facts(text):
     """鲁棒解析抽取输出为事实 list；非法/缺失整体降级为 []。"""
     if not text:
@@ -93,7 +112,9 @@ class FamilyRAG:
         self.enabled = bool(cfg.get("enabled", False))
         self.top_k = int(cfg.get("top_k", 5))
         emb_cfg = (cfg.get("embedding") or {}) or {}
-        emb_type = emb_cfg.get("type", "local")
+        # 默认本地 fastembed + bge-small-zh-v1.5 真语义（离线隐私，与 TourismKB/BrandKB 同款）；
+        # 容器无 fastembed 时 create_embedding_instance 抛错，下方已兜底回退 LocalHashEmbedding。
+        emb_type = emb_cfg.get("type", "local-st")
         try:
             self.embedding = create_embedding_instance(emb_type, emb_cfg)
         except Exception as e:
@@ -116,6 +137,15 @@ class FamilyRAG:
         self.extract_enabled = bool(ext.get("enabled", True))
         self.extract_depth = int(ext.get("trigger_depth", 0))
         self.extract_timeout = float(ext.get("timeout", 8.0))
+        # 矛盾自检测（自进化②，纯本地零 token）：用已算好的 embedding 向量 + 否定词启发式，
+        # 在新事实入库时与同设备既有事实比对，发现"高相似但语义打架"的疑似矛盾。
+        # 不做 LLM 仲裁（守零 token），只标记 conflict + 关联 conflict_with，供人工/后续消解。
+        self.conflict_detect = bool(cfg.get("conflict_detect", True))
+        # R1 触发比对下限（与既有事实相似才进入矛盾判定）
+        self.conflict_sim = float(cfg.get("conflict_sim", 0.55))
+        # R2 近重复/疑似纠错阈值（bge 实测：无关对<0.45、同主题不同值对 0.68~0.85，
+        # 故 0.78 能抓近重复/纠错且不误伤无关事实；仍可能把同主题不同事实标为"待核"，属低精 review 信号）
+        self.conflict_dup_sim = float(cfg.get("conflict_dup_sim", 0.78))
         self.extract_llm_block = (
             ext.get("llm")
             or (config.get("selected_module", {}) or {}).get("LLM")
@@ -179,6 +209,36 @@ class FamilyRAG:
         """录入/更新一条家庭事实（供对话抽取调用）。返回是否成功写入。"""
         return self.upsert_fact(device_id, content, category, tags) is not None
 
+    # ---- 矛盾自检测（自进化②，纯本地零 token） ----
+    def detect_conflicts(self, new_vec, new_content, new_id, facts):
+        """新事实入库前，与既有事实比对疑似矛盾。返回冲突事实 id 列表（可能为空）。
+
+        零 token：仅用已算好的 embedding 向量（新事实无论如何都会 embed）做余弦，
+        不调用任何 LLM。        两条启发式规则：
+          R1 高相似 + 单边否定（has_neg 异或）→ 强矛盾（如「爸爸对花粉过敏」vs「爸爸不对花粉过敏」）；
+          R2 极高相似(>=conflict_dup_sim) → 近重复/疑似纠错，标记待核（低精 review 信号，可能含同主题不同事实）。
+        只标记不仲裁、不删除、不覆盖：记忆层学会"注意到"矛盾，而非静默双存或让末句覆盖。
+        """
+        if not self.conflict_detect or not new_vec:
+            return []
+        out = []
+        neg_new = _has_neg(new_content)
+        for f in facts:
+            if f.get("id") == new_id:
+                continue
+            fv = f.get("vec")
+            if not fv or len(fv) != len(new_vec):
+                continue
+            sim = _cosine(new_vec, fv)
+            if sim < self.conflict_sim:
+                continue
+            if _has_neg(f.get("content", "")) != neg_new:
+                out.append(f.get("id"))
+                continue
+            if sim >= self.conflict_dup_sim:
+                out.append(f.get("id"))
+        return out
+
     # ---- 管理 API 友好方法（小程序主动录入/管理） ----
     @staticmethod
     def _clean_fact(f):
@@ -190,6 +250,14 @@ class FamilyRAG:
             "tags": list(f.get("tags", [])),
             "ts": f.get("ts", 0),
             "weight": f.get("weight", 1.0),
+            "active": f.get("active", True),
+            "conflict": bool(f.get("conflict", False)),
+            "conflict_with": list(f.get("conflict_with", []) or []),
+            "superseded_by": f.get("superseded_by", ""),
+            "resolved": bool(f.get("resolved", False)),
+            "resolution": f.get("resolution", ""),
+            "resolved_by": f.get("resolved_by", ""),
+            "resolved_at": f.get("resolved_at", 0),
         }
 
     def list_facts(self, device_id):
@@ -201,6 +269,117 @@ class FamilyRAG:
             return facts
         except Exception:
             return []
+
+    def get_conflicts(self, device_id):
+        """观测出口：返回该设备所有「潜在矛盾」分组（去重双向对）。
+
+        每条 group = {"pair":[id_a,id_b], "facts":[clean_a, clean_b]}；
+        facts 含 conflict / resolved / resolution 等字段，供人工复核/管理界面消费。
+        零 token：纯内存比对，不调 LLM。异常返回 []。
+        """
+        try:
+            did = normalize_device_id(device_id)
+            data = self._get_mem(did)
+            facts = data.get("facts", [])
+            by_id = {f.get("id"): f for f in facts}
+            seen = set()
+            groups = []
+            for f in facts:
+                if not f.get("conflict"):
+                    continue
+                for pid in (f.get("conflict_with") or []):
+                    pair = tuple(sorted([f.get("id"), pid]))
+                    if pair in seen:
+                        continue
+                    seen.add(pair)
+                    peer = by_id.get(pid)
+                    if peer is None:
+                        continue
+                    groups.append(
+                        {
+                            "pair": list(pair),
+                            "facts": [self._clean_fact(f), self._clean_fact(peer)],
+                        }
+                    )
+            return groups
+        except Exception:
+            return []
+
+    def resolve_conflict(self, device_id, fact_id, strategy="keep_both", resolver="human"):
+        """手动处置钩子（零 token，绝不静默覆盖/删除原始事实）。
+
+        策略（默认 keep_both = 最保守，零数据损失）：
+          - keep_both：双存，仅清除 conflict 标记 + 记决议（复核后确认保留双方）；
+          - merge    ：同 keep_both 但标记 resolution='merge'（真实文本合并由后续手动 upsert 完成，本方法不拼内容、不调 LLM）；
+          - override ：fact_id 为胜方，对端事实软淘汰（active=False + superseded_by），不物理删除（可回退）。
+        所有策略均清除 conflict 标记并写 resolved/resolved_by/resolved_at。异常返回 False。
+        """
+        if not device_id or not fact_id:
+            return False
+        strategy = (strategy or "keep_both").lower()
+        if strategy not in ("keep_both", "override", "merge"):
+            strategy = "keep_both"
+        did = normalize_device_id(device_id)
+        now = int(time.time())
+        try:
+            with self._io_lock:
+                data = self._get_mem(did)
+                facts = data.get("facts", [])
+                target = next((f for f in facts if f.get("id") == fact_id), None)
+                if target is None:
+                    return False
+                peers = [
+                    f
+                    for f in facts
+                    if f.get("id") in (target.get("conflict_with") or [])
+                ]
+                if strategy == "override":
+                    target["conflict"] = False
+                    target["active"] = True
+                    target["resolved"] = True
+                    target["resolution"] = "override"
+                    target["resolved_by"] = resolver
+                    target["resolved_at"] = now
+                    for p in peers:
+                        p["active"] = False
+                        p["superseded_by"] = fact_id
+                        p["conflict"] = False
+                        p["resolved"] = True
+                        p["resolution"] = "override"
+                        p["resolved_by"] = resolver
+                        p["resolved_at"] = now
+                else:
+                    target["conflict"] = False
+                    target["resolved"] = True
+                    target["resolution"] = strategy
+                    target["resolved_by"] = resolver
+                    target["resolved_at"] = now
+                    for p in peers:
+                        p["conflict"] = False
+                        p["resolved"] = True
+                        p["resolution"] = strategy
+                        p["resolved_by"] = resolver
+                        p["resolved_at"] = now
+                snapshot = copy.deepcopy(data)
+            # 锁外磁盘写（与既有方法一致的加固范式）
+            self._save(did, snapshot)
+            try:
+                METRICS.inc(
+                    "fuguoai_family_rag_resolved_total",
+                    labels={"device_id": did, "strategy": strategy},
+                )
+                METRICS.set_gauge(
+                    "fuguoai_family_rag_facts", len(facts), labels={"device_id": did}
+                )
+            except Exception:
+                pass
+            logger.bind(tag=TAG).info(
+                f"家庭知识冲突已处置 device={did} fact={fact_id} strategy={strategy} resolver={resolver}"
+            )
+            return True
+        except Exception as e:
+            logger.bind(tag=TAG).warning(f"家庭知识冲突消解失败: {e}")
+            return False
 
     def upsert_fact(self, device_id, content, category="", tags=None):
         """主动录入/更新一条家庭事实。返回完整条目 dict（含 id）或 None（失败/内容过短）。
@@ -255,6 +434,28 @@ class FamilyRAG:
                         "weight": 1.0,
                     }
                     facts.append(fact)
+                    # ── 矛盾自检测（仅新插入时跑；更新已有事实跳过）──
+                    conflicts = self.detect_conflicts(vec, content, fid, facts)
+                    if conflicts:
+                        fact["conflict"] = True
+                        fact["conflict_with"] = list(conflicts)
+                        for cid in conflicts:
+                            ef = next((x for x in facts if x.get("id") == cid), None)
+                            if ef is not None:
+                                ef["conflict"] = True
+                                cw = set(ef.get("conflict_with", []) or [])
+                                cw.add(fid)
+                                ef["conflict_with"] = list(cw)
+                        try:
+                            METRICS.inc(
+                                "fuguoai_family_rag_conflict_total",
+                                labels={"device_id": did},
+                            )
+                        except Exception:
+                            pass
+                        logger.bind(tag=TAG).warning(
+                            f"家庭知识潜在冲突 device={did}: new='{content}' vs {conflicts}"
+                        )
                 snapshot = copy.deepcopy(data)
             # 锁外做磁盘写：避免持锁做阻塞 IO 冻结事件循环（原实现在锁内 _load/_save）。
             # 读路径已改为内存缓存(_get_mem)，热路径不再碰磁盘。
@@ -411,7 +612,8 @@ class FamilyRAG:
         did = normalize_device_id(device_id)
         data = self._get_mem(did)
         data = self._ensure_vectors(did, data)
-        facts = data.get("facts", [])
+        # active=False = 被 override 软淘汰的事实：仍保留在库（可回退），但不进 prompt 注入
+        facts = [f for f in data.get("facts", []) if f.get("active", True)]
         if not facts:
             return []
         try:
