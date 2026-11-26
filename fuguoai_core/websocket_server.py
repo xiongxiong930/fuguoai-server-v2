@@ -36,6 +36,22 @@ _OFFLINE_GRACE_SECONDS = 60
 _OFFLINE_SCAN_INTERVAL = 30
 
 
+def _safe_headers(headers) -> dict:
+    """把 websockets 的 Headers 安全转成小写 dict。
+
+    ``dict(headers)`` 在遇到重复 header（如公网扫描器发两个 User-Agent）时，
+    Headers.__getitem__ 会抛 MultipleValuesError，直接打挂连接处理。
+    用 raw_items() 遍历并保留首个同名 header，避免该异常；语义与 dict(headers)
+    对正常请求一致（键统一小写）。
+    """
+    out = {}
+    for key, value in headers.raw_items():
+        lower_key = key.lower()
+        if lower_key not in out:
+            out[lower_key] = value
+    return out
+
+
 class HandshakeNoiseFilter(logging.Filter):
     """屏蔽无效握手产生的噪声日志（如用 HTTPS 访问 WS 端口、裸 TCP 探测）。"""
 
@@ -154,7 +170,7 @@ class WebSocketServer:
 
     async def _handle_connection(self, websocket: websockets.ServerConnection):
         # 设备标识优先取 header；缺失时回退到 URL 查询参数
-        headers = dict(websocket.request.headers)
+        headers = _safe_headers(websocket.request.headers)
         if headers.get("device-id", None) is None:
             if not await self._resolve_identity_from_query(websocket):
                 return
@@ -240,7 +256,7 @@ class WebSocketServer:
         """连接风暴熔断检查；返回 True 表示放行，False 表示已拦截关闭。"""
         try:
             cfg = (self.config or {}).get("conn_storm_guard") or {}
-            hdrs = dict(websocket.request.headers)
+            hdrs = _safe_headers(websocket.request.headers)
             if not (cfg.get("enabled", True) and hdrs.get("x-role") != "phone"):
                 return True
             dev = normalize_device_id(hdrs.get("device-id"))
@@ -299,7 +315,7 @@ class WebSocketServer:
         if not (self.auth_enable or self.device_ws_auth_enable):
             return
 
-        headers = dict(websocket.request.headers)
+        headers = _safe_headers(websocket.request.headers)
         # B-5 模式B：phone 端握手放行，认证延迟到 hello（用户 JWT 验签，
         # 失败回 auth_failed 并关连接；P0-3 握手超时兜底防挂空连接）。
         if headers.get("x-role") == "phone":

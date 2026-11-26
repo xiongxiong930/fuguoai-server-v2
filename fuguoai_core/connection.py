@@ -312,7 +312,16 @@ class ConnectionHandler:
             # 获取运行中的事件循环（必须在异步上下文中）
             self.loop = asyncio.get_running_loop()
 
-            self.headers = dict(ws.request.headers)
+            # 安全转 Headers：公网扫描器可能发重复 header（如两个 user-agent），
+            # dict(Headers) 会抛 MultipleValuesError 打挂连接。用 raw_items 保留首个同名值。
+            try:
+                self.headers = dict(ws.request.headers)
+            except Exception:
+                self.headers = {}
+                for _k, _v in ws.request.headers.raw_items():
+                    _kl = _k.lower()
+                    if _kl not in self.headers:
+                        self.headers[_kl] = _v
             real_ip = self.headers.get("x-real-ip") or self.headers.get(
                 "x-forwarded-for"
             )
@@ -422,8 +431,15 @@ class ConnectionHandler:
                 async for message in self.websocket:
                     await self._route_message(message)
             except websockets.exceptions.ConnectionClosed as e:
+                # websockets 14.x 的 ConnectionClosed 无 rcode 属性，真实字段是 code/rcvd/sent。
+                # 旧日志的 rcode=None 恒失真，无法区分正常 close(1000) 与异常断网(1006)。
+                _rcvd = getattr(e, "rcvd", None)
+                _sent = getattr(e, "sent", None)
+                _rcvd_code = getattr(_rcvd, "code", None)
+                _sent_code = getattr(_sent, "code", None)
                 self.logger.bind(tag=TAG).info(
-                    f"连接关闭(WS) rcode={getattr(e, 'rcode', None)} "
+                    f"连接关闭(WS) code={getattr(e, 'code', None)} "
+                    f"rcvd={_rcvd_code} sent={_sent_code} "
                     f"reason={getattr(e, 'reason', '')!r} "
                     f"server_initiated={getattr(self, '_server_close', False)}"
                 )

@@ -24,6 +24,8 @@ from aiohttp import web
 from fuguoai_core.api.registry import register_routes
 from fuguoai_core.auth import AuthManager
 from fuguoai_core.utils.config_holder import get_config
+from fuguoai_core.utils.agent_config_store import get_agent_config_store
+from fuguoai_core.utils.util import normalize_device_id
 from fuguoai_plugins.functions.get_weather import (
     get_weather_struct,
     NORMALIZED_WEATHER_ICONS,
@@ -101,6 +103,19 @@ async def handle_weather(request):
 
     weather_config = (config.get("plugins", {}) or {}).get("get_weather", {}) or {}
     location = request.query.get("location", "").strip() or None
+
+    # C项：location 缺失时回退到设备配置的城市（零 location 查询）
+    # 仅当 query 未给 location 才查 store，避免对带 location 的请求增加开销。
+    if not location:
+        try:
+            store = get_agent_config_store()
+            if store:
+                cfg = store.get_config(normalize_device_id(device_id))
+                if cfg and cfg.get("weather_city"):
+                    location = cfg["weather_city"].strip() or None
+        except Exception as e:
+            logger.warning(f"天气接口读取设备城市失败 device={device_id}: {e}")
+
     client_ip = None if location else _client_ip(request)
 
     # 缓存（按 provider + 最终城市/IP 维度），防轮询打爆上游

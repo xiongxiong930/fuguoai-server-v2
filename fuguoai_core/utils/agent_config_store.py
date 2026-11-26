@@ -12,6 +12,9 @@
 - 每线程连接缓存 + WAL（高发读写更稳，避免每次调用 open/close）。
 - 连接层抽成 `_connect()`；所有读写经 `_safe()` 包裹，异常降级。
 - 公开 API / KNOWN_COLUMNS / SQL schema 完全兼容调用方与线上库文件。
+
+C 项（天气城市后端维护）：新增 `weather_city` 列，供设备「零 location」天气查询
+——小程序/iot 写入设备默认城市，handle_weather 在 location 缺失时回退到该值。
 """
 import json
 import logging
@@ -32,7 +35,7 @@ _thread_local = threading.local()
 KNOWN_COLUMNS = (
     "device_id", "user_id", "wakeup_words", "prompt",
     "tts_provider", "voice", "speed", "volume", "tone", "dialect",
-    "active_preset",
+    "active_preset", "weather_city",
 )
 
 _TABLE_DDL = (
@@ -47,6 +50,7 @@ _TABLE_DDL = (
     "volume REAL,"
     "tone TEXT,"
     "dialect TEXT,"
+    "weather_city TEXT,"
     "updated_at INTEGER,"
     "raw_json TEXT)"
 )
@@ -54,7 +58,7 @@ _TABLE_DDL = (
 _COLS = (
     "device_id", "user_id", "wakeup_words", "prompt", "tts_provider",
     "voice", "speed", "volume", "tone", "dialect", "active_preset",
-    "updated_at", "raw_json",
+    "weather_city", "updated_at", "raw_json",
 )
 
 
@@ -94,6 +98,14 @@ class AgentConfigStore:
                 conn.commit()
             except sqlite3.Error:
                 pass
+            # C项：迁移新增 weather_city 列（已存在则忽略）
+            try:
+                conn.execute(
+                    "ALTER TABLE device_agent_config ADD COLUMN weather_city TEXT"
+                )
+                conn.commit()
+            except sqlite3.Error:
+                pass
         except sqlite3.Error as e:
             logger.warning(f"device_agent_config 表初始化失败: {e}")
 
@@ -113,7 +125,8 @@ class AgentConfigStore:
         def _do(conn):
             cur = conn.execute(
                 "SELECT device_id, user_id, wakeup_words, prompt, tts_provider, "
-                "voice, speed, volume, tone, dialect, active_preset, updated_at, raw_json "
+                "voice, speed, volume, tone, dialect, active_preset, weather_city, "
+                "updated_at, raw_json "
                 "FROM device_agent_config WHERE device_id=?",
                 (device_id,),
             )
@@ -148,20 +161,23 @@ class AgentConfigStore:
             conn.execute(
                 "INSERT INTO device_agent_config("
                 "device_id, user_id, wakeup_words, prompt, tts_provider, voice, "
-                "speed, volume, tone, dialect, active_preset, updated_at, raw_json) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "speed, volume, tone, dialect, active_preset, weather_city, "
+                "updated_at, raw_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(device_id) DO UPDATE SET "
                 "user_id=excluded.user_id, wakeup_words=excluded.wakeup_words, "
                 "prompt=excluded.prompt, tts_provider=excluded.tts_provider, "
                 "voice=excluded.voice, speed=excluded.speed, volume=excluded.volume, "
                 "tone=excluded.tone, dialect=excluded.dialect, "
                 "active_preset=excluded.active_preset, "
+                "weather_city=excluded.weather_city, "
                 "updated_at=excluded.updated_at, raw_json=excluded.raw_json",
                 (
                     device_id, merged.get("user_id"), merged.get("wakeup_words"),
                     merged.get("prompt"), merged.get("tts_provider"), merged.get("voice"),
                     merged.get("speed"), merged.get("volume"), merged.get("tone"),
                     merged.get("dialect"), merged.get("active_preset"),
+                    merged.get("weather_city"),
                     merged.get("updated_at"), merged.get("raw_json"),
                 ),
             )
@@ -199,7 +215,8 @@ class AgentConfigStore:
         def _do(conn):
             cur = conn.execute(
                 "SELECT device_id, user_id, wakeup_words, prompt, tts_provider, "
-                "voice, speed, volume, tone, dialect, active_preset, updated_at, raw_json "
+                "voice, speed, volume, tone, dialect, active_preset, weather_city, "
+                "updated_at, raw_json "
                 "FROM device_agent_config " + where,
                 params,
             )
@@ -222,8 +239,9 @@ class AgentConfigStore:
             "tone": r[8],
             "dialect": r[9],
             "active_preset": r[10],
-            "updated_at": r[11],
-            "raw_json": json.loads(r[12]) if r[12] else None,
+            "weather_city": r[11],
+            "updated_at": r[12],
+            "raw_json": json.loads(r[13]) if r[13] else None,
         }
 
 
