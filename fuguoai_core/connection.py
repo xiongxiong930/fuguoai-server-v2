@@ -1515,6 +1515,25 @@ class ConnectionHandler:
                 on_new_user_turn(self, query, self.config)
             except Exception:
                 pass
+            # proactive 沉默回归（自进化）：用户一轮真实对话=一次活动信号。
+            # 只对已显式开启 proactive 的设备写状态，默认不落盘、零行为变更。
+            try:
+                if self.device_id:
+                    from fuguoai_core.utils.proactive_engine import get_proactive_engine
+                    _pe = get_proactive_engine()
+                    if _pe.get_config(self.device_id).get("enabled"):
+                        _pe.note_activity(self.device_id)
+            except Exception:
+                pass
+            # 行动→记忆回写（卡位B）：真实对话=用户开口，配对最近一条主动动作的响应。
+            # 与 proactive.enabled 解耦，由 action_memory.enabled 独立门控（默认关）。
+            try:
+                if self.device_id:
+                    from fuguoai_core.utils.action_memory import record_response
+                    from fuguoai_core.utils.config_holder import get_config as _gc
+                    record_response(_gc(), self.device_id)
+            except Exception:
+                pass
             current_sentence_id = str(uuid.uuid4().hex)
             self.sentence_id = current_sentence_id
             self.dialogue.put(Message(role="user", content=query))

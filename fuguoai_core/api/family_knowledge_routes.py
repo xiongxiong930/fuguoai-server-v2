@@ -12,6 +12,13 @@
 - GET    /api/v1/family-knowledge/{device_id}/schema    类别元数据（前端渲染录入表单用）
 - GET    /api/v1/family-knowledge/{device_id}/conflicts 列出潜在矛盾分组（去重双向对，含双方 clean fact）
 - POST   /api/v1/family-knowledge/{device_id}/resolve   处置一条矛盾（body: fact_id 必填, strategy=keep_both|merge|override, resolver?）
+- GET    /api/v1/family-knowledge/{device_id}/corrections 列出待核纠错候选（纠错闭环人工闸门）
+- POST   /api/v1/family-knowledge/{device_id}/corrections/approve 人工确认转正（body: fact_id 必填, supersede?）
+- GET    /api/v1/family-knowledge/{device_id}/export      导出家庭记忆（事实/矛盾/纠错，不含向量）
+          ↑ 含 provenance_summary（明说/抽取分布）+ erasure_audit/log（擦除审计摘要与明细）
+
+可核查可擦除链（2026-11-29）：每条事实带 provenance/confidence/source_query；DELETE /
+DELETE all 记 append-only 擦除审计（删了什么/谁删的/何时/来源），导出可见摘要与明细。
 
 设计要点
 --------
@@ -35,10 +42,24 @@ from fuguoai_core.device_access import DeviceBindingStore
 from fuguoai_core.utils.util import normalize_device_id
 from fuguoai_core.utils.family_rag import get_family_rag
 from fuguoai_core.utils.metrics import METRICS
+from fuguoai_core.utils.memory_erasure_audit import (
+    record_erasure, read_audit as read_erasure_audit, audit_summary as erasure_summary,
+)
 
 
 TAG = "family_knowledge_routes"
 logger = logging.getLogger(TAG)
+
+
+def _operator(request) -> str:
+    """取擦除操作者身份；已鉴权过（_resolve），这里只取 user_id/openid 用于审计。"""
+    try:
+        user = api_guard(request)
+        if isinstance(user, web.Response):
+            return ""
+        return str((user or {}).get("user_id") or (user or {}).get("openid") or "")[:80]
+    except Exception:
+        return ""
 
 
 # 类别元信息（供小程序渲染家庭知识录入表单）
@@ -183,6 +204,12 @@ async def handle_delete(request):
     fact_id = request.query.get("fact_id", "").strip()
     if not fact_id:
         return _err(400, "query 参数 fact_id 必填")
+    # 删前取快照用于擦除审计（可核查：删了什么/来源/谁删的/何时）。异常不影响删除。
+    try:
+        erased = [store._clean_fact(f) for f in store.list_facts(did)
+                  if f.get("id") == fact_id]
+    except Exception:
+        erased = []
     try:
         removed = store.remove_fact(did, fact_id)
     except Exception as ex:
@@ -190,6 +217,7 @@ async def handle_delete(request):
         return _err(500, "删除失败")
     if not removed:
         return _err(404, "该家庭知识不存在")
+    record_erasure(did, _operator(request), "delete", erased)
     _inc_api("DELETE", did)
     return _add_cors(request, _ok({"device_id": did, "removed": True}))
 
@@ -210,11 +238,17 @@ async def handle_clear(request):
         body = {}
     if not isinstance(body, dict) or body.get("confirm") != "YES":
         return _err(400, "清空需 body 携带 {\"confirm\":\"YES\"}")
+    # 清空前取全部事实快照用于擦除审计（批量擦除同样可核查）。异常不影响清空。
+    try:
+        erased = [store._clean_fact(f) for f in store.list_facts(did)]
+    except Exception:
+        erased = []
     try:
         n = store.clear(did)
     except Exception as ex:
         logger.error(f"家庭知识清空失败 device={did}: {ex}")
         return _err(500, "清空失败")
+    record_erasure(did, _operator(request), "clear", erased)
     _inc_api("DELETE_ALL", did)
     return _add_cors(request, _ok({"device_id": did, "removed": n}))
 
@@ -295,6 +329,111 @@ async def handle_resolve(request):
     }))
 
 
+async def handle_list_pending_corrections(request):
+    """GET /api/v1/family-knowledge/{device_id}/corrections —— 列出待核纠错候选。
+
+    纠错记忆闭环的人工闸门：候选 active=False、不进正式召回，供人工在此复核。
+    返回 {"corrections":[{...pending_correction=True...}, ...]}。零 token。
+    """
+    err, did = _resolve(request, request.match_info["device_id"])
+    if err:
+        return err
+    store, e = _store_or_err()
+    if e:
+        return e
+    _inc_api("GET_CORRECTIONS", did)
+    try:
+        pending = store.list_pending_corrections(did)
+    except Exception as ex:
+        logger.error(f"纠错候选查询失败 device={did}: {ex}")
+        return _err(500, "查询失败")
+    return _add_cors(request, _ok({
+        "device_id": did,
+        "corrections": pending,
+    }))
+
+
+async def handle_approve_correction(request):
+    """POST /api/v1/family-knowledge/{device_id}/corrections/approve —— 人工确认转正。
+
+    body: {"fact_id":str(必填), "supersede":bool(默认 true)}
+    - 仅 pending_correction=True 的候选可被转正（普通事实返回 404，防误操作）；
+    - supersede=true 软淘汰对端旧事实（active=False，可回退），避免新旧同进 prompt 打架。
+    零 token；人工显式调用，绝不自动生效。
+    """
+    err, did = _resolve(request, request.match_info["device_id"])
+    if err:
+        return err
+    store, e = _store_or_err()
+    if e:
+        return e
+    if not store.enabled:
+        return _err(503, "FamilyRAG 未启用")
+    try:
+        body = await request.json()
+    except Exception:
+        return _err(400, "请求体须为 JSON")
+    if not isinstance(body, dict):
+        return _err(400, "请求体须为对象")
+    fact_id = body.get("fact_id")
+    if not isinstance(fact_id, str) or not fact_id.strip():
+        return _err(400, "fact_id 必填")
+    supersede = body.get("supersede", True)
+    if not isinstance(supersede, bool):
+        return _err(400, "supersede 须为布尔值")
+    try:
+        ok = store.approve_correction(did, fact_id.strip(), supersede)
+    except Exception as ex:
+        logger.error(f"纠错候选转正失败 device={did}: {ex}")
+        return _err(500, "转正失败")
+    if not ok:
+        return _err(404, "该纠错候选不存在或已被处置")
+    _inc_api("APPROVE_CORRECTION", did)
+    return _add_cors(request, _ok({
+        "device_id": did,
+        "fact_id": fact_id.strip(),
+        "supersede": supersede,
+        "approved": True,
+    }))
+
+
+async def handle_export(request):
+    """GET /api/v1/family-knowledge/{device_id}/export —— 导出可读家庭记忆。
+
+    只读、不含向量/密钥，供用户备份、审阅与合规使用。矛盾/纠错也一并导出，
+    让用户看到"它记住了什么、哪里对不上、改了什么"。
+    """
+    err, did = _resolve(request, request.match_info["device_id"])
+    if err:
+        return err
+    store, e = _store_or_err()
+    if e:
+        return e
+    _inc_api("EXPORT", did)
+    try:
+        facts = [store._clean_fact(f) for f in store.list_facts(did)]
+        conflicts = store.get_conflicts(did) or []
+        corrections = [store._clean_fact(f) for f in store.list_pending_corrections(did)]
+    except Exception as ex:
+        logger.error(f"家庭记忆导出失败 device={did}: {ex}")
+        return _err(500, "导出失败")
+    return _add_cors(request, _ok({
+        "device_id": did,
+        "facts": facts,
+        "conflicts": conflicts,
+        "corrections": corrections,
+        # 可核查汇总：来源分布（明说/抽取）+ 历史擦除审计摘要。
+        # 逐条 provenance/confidence 已在每条 fact 内（_clean_fact）。
+        "provenance_summary": {
+            "explicit": sum(1 for f in facts if f.get("provenance") == "explicit"),
+            "inferred": sum(1 for f in facts if f.get("provenance") == "inferred"),
+            "total": len(facts),
+        },
+        "erasure_audit": erasure_summary(did),
+        "erasure_log": read_erasure_audit(did, limit=50),
+    }))
+
+
 async def handle_options(request):
     return _add_cors(request, web.Response(status=204))
 
@@ -308,8 +447,14 @@ def register(app):
     app.router.add_get("/api/v1/family-knowledge/{device_id}/schema", handle_schema)
     app.router.add_get("/api/v1/family-knowledge/{device_id}/conflicts", handle_conflicts)
     app.router.add_post("/api/v1/family-knowledge/{device_id}/resolve", handle_resolve)
+    app.router.add_get("/api/v1/family-knowledge/{device_id}/corrections", handle_list_pending_corrections)
+    app.router.add_post("/api/v1/family-knowledge/{device_id}/corrections/approve", handle_approve_correction)
+    app.router.add_get("/api/v1/family-knowledge/{device_id}/export", handle_export)
     app.router.add_options("/api/v1/family-knowledge/{device_id}", handle_options)
     app.router.add_options("/api/v1/family-knowledge/{device_id}/all", handle_options)
     app.router.add_options("/api/v1/family-knowledge/{device_id}/schema", handle_options)
     app.router.add_options("/api/v1/family-knowledge/{device_id}/conflicts", handle_options)
     app.router.add_options("/api/v1/family-knowledge/{device_id}/resolve", handle_options)
+    app.router.add_options("/api/v1/family-knowledge/{device_id}/corrections", handle_options)
+    app.router.add_options("/api/v1/family-knowledge/{device_id}/corrections/approve", handle_options)
+    app.router.add_options("/api/v1/family-knowledge/{device_id}/export", handle_options)

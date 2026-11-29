@@ -1,0 +1,202 @@
+"""可信执行环（L4→L5 合环）：approve → execute → verify → rollback。
+
+设计纪律（守先别固，逐条不可违）
+--------------------------------
+1. **不改 config.yaml 真值源**：execute 只把生效值写进独立 override 文件
+   ``data/self_evolution_sandbox/overrides.json``；读方需显式取 override 才生效。
+   生产 config.yaml / data/.config.yaml 永不被本模块写入。
+2. **apply() 恒拒绝不变**：本模块不触碰原 apply 的安全底线；执行必须走
+   approve + execute 的显式两步，且审批需人给的 approval_token。
+3. **批准权在人**：approve() 必须传 approval_token（非空），否则拒绝。
+   本模块不签发 token——token 由管理方/用户通过带外方式提供。
+4. **可回滚**：每条 execute 前记 before 快照，rollback 恢复并标记 rolled_back_at。
+5. **全审计**：approve/execute/verify/rollback 全 append-only 写既有 audit.jsonl。
+6. **零 token**：纯本地读写，不调 LLM；异常全吞，绝不阻塞主流程。
+
+与沙盒的关系
+------------
+propose()（在 self_evolution_sandbox.py）产出 status=proposed 的提案 →
+approve() 把它推进到 approved → execute() 写 override 并标 applied →
+verify() 复核 override 与提案一致 → rollback() 删除 override 恢复 before。
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from fuguoai_core.utils import self_evolution_sandbox as _sb
+
+_DIRNAME = "self_evolution_sandbox"
+_OVERRIDES = "overrides.json"
+_WRITE_LOCK = threading.Lock()
+
+
+def _override_path() -> str:
+    return os.path.join(_sb._get_project_dir(), "data", _DIRNAME, _OVERRIDES)
+
+
+def _load_overrides() -> Dict[str, Any]:
+    try:
+        p = _override_path()
+        if not os.path.exists(p):
+            return {}
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_overrides(doc: Dict[str, Any]) -> bool:
+    try:
+        p = _override_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with _WRITE_LOCK:
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(doc, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+def _find_proposal(proposal_id: str) -> Optional[Dict[str, Any]]:
+    """从 append-only 审计里找该提案的最新状态记录。"""
+    try:
+        for row in _sb.read_audit(limit=100000):
+            if row.get("proposal_id") == proposal_id and row.get("action") in (
+                    "proposed", "approved", "executed", "rolled_back", "verified"):
+                return row
+    except Exception:
+        pass
+    return None
+
+
+def approve(config: Optional[Dict[str, Any]], proposal_id: str,
+            approval_token: str, approver: str = "") -> Optional[Dict[str, Any]]:
+    """人显式批准：proposed → approved。token 由管理方带外提供，本模块不签发。"""
+    if not _sb.enabled(config):
+        return None
+    if not approval_token or not str(approval_token).strip():
+        _sb._append_audit({"action": "approve_denied", "proposal_id": str(proposal_id or ""),
+                           "reason": "missing_approval_token"})
+        return None
+    prop = _find_proposal(proposal_id)
+    if prop is None or prop.get("action") != "proposed":
+        _sb._append_audit({"action": "approve_denied", "proposal_id": str(proposal_id or ""),
+                           "reason": "not_in_proposed_state"})
+        return None
+    row = {
+        "action": "approved", "proposal_id": str(proposal_id),
+        "mechanism": prop.get("mechanism", ""), "param": prop.get("param", ""),
+        "before_value": prop.get("before_value"),
+        "proposed_value": prop.get("proposed_value"),
+        "approver": str(approver or "")[:80],
+    }
+    return row if _sb._append_audit(row) else None
+
+
+def execute(config: Optional[Dict[str, Any]], proposal_id: str) -> Optional[Dict[str, Any]]:
+    """执行已批准提案：写 override（不改 config 真值源），返回执行记录。"""
+    if not _sb.enabled(config):
+        return None
+    prop = _find_proposal(proposal_id)
+    if prop is None or prop.get("action") != "approved":
+        _sb._append_audit({"action": "execute_denied", "proposal_id": str(proposal_id or ""),
+                           "reason": "not_approved"})
+        return None
+    # 再次校验边界（防止提案生成后边界被改松）
+    cfg = _sb._cfg(config)
+    b = _sb._boundary(cfg, prop.get("mechanism", ""), prop.get("param", ""))
+    if b is None or not _sb._in_boundary(prop.get("proposed_value"), b):
+        _sb._append_audit({"action": "execute_denied", "proposal_id": str(proposal_id),
+                           "reason": "out_of_boundary_at_execute"})
+        return None
+    key = f"{prop.get('mechanism')}|{prop.get('param')}"
+    doc = _load_overrides()
+    doc[key] = {
+        "proposal_id": str(proposal_id),
+        "mechanism": prop.get("mechanism", ""),
+        "param": prop.get("param", ""),
+        "value": prop.get("proposed_value"),
+        "before_value": prop.get("before_value"),
+        "applied_at": int(time.time()),
+        "status": "applied",
+    }
+    if not _save_overrides(doc):
+        return None
+    row = {"action": "executed", "proposal_id": str(proposal_id), "key": key,
+           "value": prop.get("proposed_value"), "before_value": prop.get("before_value")}
+    return row if _sb._append_audit(row) else None
+
+
+def verify(config: Optional[Dict[str, Any]], proposal_id: str) -> Tuple[bool, str]:
+    """执行后复核：override 存在、值与提案一致、边界仍合法。返回 (ok, 说明)。"""
+    if not _sb.enabled(config):
+        return False, "sandbox_disabled"
+    doc = _load_overrides()
+    hit = None
+    for key, rec in doc.items():
+        if rec.get("proposal_id") == proposal_id:
+            hit = rec
+            break
+    if hit is None:
+        _sb._append_audit({"action": "verified", "proposal_id": str(proposal_id), "ok": False,
+                           "reason": "override_missing"})
+        return False, "override_missing"
+    # 必须从审计里找 proposed 那条拿原始提案值：_find_proposal 可能返回
+    # executed/approved 记录，它们不含 proposed_value 字段（曾致 verify 误判 mismatch）。
+    prop = {}
+    for row in _sb.read_audit(limit=100000):
+        if row.get("proposal_id") == proposal_id and row.get("action") == "proposed":
+            prop = row
+            break
+    ok = bool(prop) and (str(hit.get("value")) == str(prop.get("proposed_value")))
+    reason = "consistent" if ok else "value_mismatch"
+    _sb._append_audit({"action": "verified", "proposal_id": str(proposal_id),
+                       "ok": ok, "reason": reason})
+    return ok, reason
+
+
+def rollback(config: Optional[Dict[str, Any]], proposal_id: str) -> Optional[Dict[str, Any]]:
+    """真回滚：删除 override，恢复 before 语义，标记 rolled_back_at。"""
+    if not _sb.enabled(config):
+        return None
+    doc = _load_overrides()
+    removed = None
+    for key in list(doc.keys()):
+        if doc[key].get("proposal_id") == proposal_id:
+            removed = doc.pop(key)
+            break
+    if removed is None:
+        _sb._append_audit({"action": "rolled_back", "proposal_id": str(proposal_id),
+                           "ok": False, "reason": "override_not_found"})
+        return None
+    if not _save_overrides(doc):
+        return None
+    row = {"action": "rolled_back", "proposal_id": str(proposal_id), "ok": True,
+           "restored_value": removed.get("before_value"), "key": removed.get("mechanism", "") + "|" + removed.get("param", "")}
+    return row if _sb._append_audit(row) else None
+
+
+def get_effective_value(mechanism: str, param: str) -> Tuple[bool, Any]:
+    """读生效值：(是否被 override, 值)。调用方需显式调用才会拿到 override。"""
+    try:
+        rec = _load_overrides().get(f"{mechanism}|{param}")
+        if rec and rec.get("status") == "applied":
+            return True, rec.get("value")
+    except Exception:
+        pass
+    return False, None
+
+
+def snapshot() -> Dict[str, Any]:
+    """只读快照：当前生效 overrides 计数 + 状态分布。供体检消费。"""
+    doc = _load_overrides()
+    statuses: Dict[str, int] = {}
+    for rec in doc.values():
+        s = str(rec.get("status", "unknown"))
+        statuses[s] = statuses.get(s, 0) + 1
+    return {"overrides_total": len(doc), "statuses": statuses}

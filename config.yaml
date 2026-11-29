@@ -541,8 +541,19 @@ BrandKB:
 FamilyRAG:
   enabled: false           # 默认关；开启后对话自动抽取家庭事实（需 LLM 抽取，有少量额外调用）
   top_k: 5
-  min_score: 0.0           # 相关度闸门：0=关闭；生产可配 0.40（bge 实测召回 24/24 且无关泄漏 0/20）
+  min_score: 0.0           # 相关度闸门：0=关闭；159 生产 0.50（bge 实测 recall 24/24；单阈值共享词泄漏 1/20，叠加 intent_gate 后 0/20）
   rel_gap: 0.0
+  intent_gate: true        # 通用意图门：天气/时间/设备/导航等任务问句不召回家庭事实，挡共享词误召回
+  # 记忆可信层（11月范式·卡位C）：每条事实打 provenance（explicit 用户明说 / inferred 模型抽取）+ confidence。
+  # 只加元数据、不改召回排序（零行为变化），管理页/导出可区分"明说事实"与"推断结论"。
+  # 明说覆盖抽取会升级为 explicit；抽取不会把明说降级。
+  provenance:
+    enabled: true
+    inferred_confidence: 0.6  # 抽取结论的可信度降权（0-1），明说恒 1.0
+  decay:                   # 零 token 时间衰减：只调检索排序，不改/不删事实
+    enabled: false
+    half_life_days: 180    # 180 天半衰期；对生日/健康等高频重要事实影响很小
+    floor: 0.25            # 衰减下限，老事实永不被完全抹掉
   extract:
     enabled: true
   # 矛盾自检测（自进化②，纯本地零 token）：新事实入库时与既有事实比 embedding 余弦 + 否定词启发式，
@@ -603,6 +614,106 @@ implicit_feedback:
   repeat_penalty: 1.2       # 重问扣分
   negation_penalty: 1.2     # 否定/不满词扣分
   positive_bonus: 0.8       # 确认/满意词加分
+
+# 全局经验聚合层（P4 自进化）：跨设备隐式负反馈 → 只读话术修正建议。
+# 采集: 隐式反馈后台线程把事件追加 data/global_experience/events.jsonl（默认关）。
+# 聚合: 离线跑 `python -m fuguoai_core.utils.global_experience`，产出 suggestions_<ts>.json。
+# ★ 只读建议、绝不自动改 config/prompt/知识库；采纳与否由人工决定。默认全关（守先别固）。
+global_experience:
+  enabled: false            # 总开关：false=不采集（聚合仍可离线跑历史数据）
+  collect: true             # enabled 前提下是否落事件（可单独停采集、保留聚合）
+  store_query: true         # false=不存 query 文本只留信号统计（更隐私；此时聚类退化为"(未存储文本)"）
+  query_max_chars: 60       # query 归一化后截断长度（隐私 + 防长文本）
+  max_bytes: 5242880        # events.jsonl 超过此值轮转为 .1（防无限增长）
+  min_occurrences: 5        # 一条问题至少出现 N 次才进建议
+  min_devices: 2            # 至少涉及 N 个设备（防单设备噪声冒充"全局经验"）
+  neg_rate_floor: 0.4       # 负面率下限
+  top_k: 10                 # 最多产出 N 条建议
+
+# 纠错记忆闭环（P4 延伸）：用户否定轮("不对/错了")提取待核纠错候选 → 家庭 RAG pending 区。
+# 候选 active=False 不进正式召回；与旧事实形成矛盾对，走 P1 矛盾处置链；人工确认才转正。
+# ★ 零 token（纯规则）+ 零延迟（后台线程）。默认关闭（守先别固）。
+correction_loop:
+  enabled: false            # 总开关：false=不提取纠错候选
+
+# L5 可信自演化沙盒（11月范式·卡位A）：用户划边界内的机制修订提议，可审计可回滚。
+# 默认全关；propose 只生成 status=proposed/auto_applied=false 提案，apply 恒拒绝（框架阶段）。
+# boundaries 未声明的 (mechanism,param) 一律拒绝；提案值必须落在 min/max 内。
+self_evolution_sandbox:
+  enabled: false            # 默认关（守先别固）
+  auto_apply: false         # 恒 false；框架阶段即使 true 也不落地
+  boundaries: {}            # 例：proactive: {topic_demote_factor: {min: 0.0, max: 1.0}}
+
+# 可信执行环（L4→L5 合环）：approve→execute→verify→rollback。
+# 执行只写独立 overrides.json，绝不改 config.yaml / data/.config.yaml 真值源；
+# approve 需人带外提供 approval_token；apply() 恒拒绝的安全底线不变。
+# 本段无需配置（模块随 sandbox.enabled 门控），此处仅作说明。
+
+# 元进化（规则本身进入进化）：观察 rules 使用/命中，零命中规则生成 meta 提案。
+# 随 sandbox.enabled 门控，无独立开关。
+
+# 记忆重构与遗忘（从仓库到认知）：consolidate/forget/reconstruct，默认关、零 token。
+memory_consolidation:
+  enabled: false            # 默认关
+  similarity_threshold: 0.6 # consolidate 重叠阈值（单字/bigram Jaccard 取大）
+  forget_min_age_days: 90   # forget 最小年龄（天）；explicit 明说永不自动忘
+  forget_confidence_max: 0.5 # forget 可信度上限
+
+# 行动→记忆回写闭环（11月范式·卡位B）：主动动作发出→用户是否响应→忽略率→降权提案。
+# 降权提案经 L5 沙盒 propose() 进 proposed 区（须沙盒 boundaries 声明对应 param），
+# 绝不直接改 proactive 配置/prompt。零 token、后台、默认关。
+action_memory:
+  enabled: false            # 默认关
+  response_window_sec: 180  # 主动动作后 N 秒内用户开口=响应，否则=忽略
+  min_samples: 3            # 同 topic 至少 N 次主动动作才评估降权
+  ignore_rate_floor: 0.6    # 忽略率≥此值才生成降权提案
+
+# 记忆→感知时机门（11月范式·卡位B/原R3）：记忆决定"此刻该不该主动开口"。
+# 只挡主动触发（用户问答不受影响）、不删改事实、零 token、默认关。
+# suppress=命中敏感词不说；defer=深夜家庭话题推迟；downrank=敏感类别降权；allow=正常。
+memory_timing_gate:
+  enabled: false
+  sensitive_categories: [health, loss, conflict]
+  sensitive_keywords: [去世, 走了, 离婚, 病, 癌, 住院, 手术, 隐私, 抑郁]
+  downrank_factor: 0.3
+  quiet_after_hour: 22
+  quiet_before_hour: 8
+
+# 本地/云端升云判据（11-24 对标）：按隐私/工具/复杂度信号决定在哪算。
+# 纯规则、零 token、只决策不执行（不改 selected_module，采纳是集成方的事）。默认关。
+inference_routing:
+  enabled: false
+  default_decision: local   # local / cloud
+  local_max_chars: 40
+  cloud_keywords: [深入, 详细分析, 推理, 对比, 计算, 一步步]
+  tool_keywords: [天气, 导航, 怎么走, 订票, 新闻, 翻译, 汇率, 快递, 股价]
+  privacy_keywords: [隐私, 密码, 身份证, 银行卡, 病历]
+  local_only_keywords: [离线, 没网, 断网, 本地模式, 不要联网]
+
+# 方言标本库（11-24 对标）：语料采集规范 + 发音人授权链 + 离线兜底词表。
+# 只管标本与授权，不接 ASR 引擎。默认关；撤权后语料自动不进离线词表（原文保留可恢复）。
+dialect_corpus:
+  enabled: false
+
+# 回忆录产线（11-24 对标）：口述访谈→时间轴章节→书稿导出（Markdown/JSON，预留PDF钩子）。
+# 陪聊硬件唯一能收第二次钱的地方。不调 LLM/ASR，只做数据编排。默认关。
+memoir:
+  enabled: false
+
+# 纹样确权链（11-24 对标）：生成即登记、可追溯原纹样、授权门。纯后端数据层。默认关。
+pattern_provenance:
+  enabled: false
+
+# 动作非遗纠错（11-24 对标）：骨骼关键点模板库+实时比对+阈值。端侧给关键点，后端判定。默认关。
+motion_correction:
+  enabled: false
+  pass_ratio: 0.8          # 通过阈值：达标关节点占比
+
+# 双机相触近场配对（11-24 对标）：相触解锁隐藏剧情，nonce 校验+幂等+冷却。默认关。
+device_pairing:
+  enabled: false
+  session_ttl_sec: 60      # 配对会话有效期
+  cooldown_sec: 300        # 解锁后冷却，防刷
 
 # 合规层（Compliance，#146 示范）：儿童模式 / 录音不出域 / 物理静音配合 / 数据加密标记。
 # 审计日志（data/compliance.db, audit_log 表）始终开启，不随 enabled 关闭；

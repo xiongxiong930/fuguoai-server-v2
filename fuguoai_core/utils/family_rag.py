@@ -58,6 +58,35 @@ AI回答：{assistant}
 # 否定标记（保守集：只收录语义明确的否定前缀，避免"不想/不要"误判为事实否定）
 _NEG_MARKERS = ("不", "没", "没有", "无", "非", "并非", "不再", "没在", "没用")
 
+# 通用意图门（共享词误召回防护）：用户问的是天气/时间/设备/导航/交易等通用任务时，
+# 即使 embedding 因共享实体（如"武汉"）与家庭事实相似，也不注入家庭记忆。
+# 若 query 明确带了家庭成员/家庭主体词则直接放行——"母亲的公司附近有什么交通设施"
+# 含"附近"但属于合法家庭问句，不能被通用意图门误杀。
+_GENERIC_INTENT_PATTERNS = (
+    re.compile(r"(天气|气温|下雨|预报|空气质量)"),
+    re.compile(r"(几点|现在.*时间|今天.*日期|星期几)"),
+    re.compile(r"(电量|充电|蓝牙|wifi|无线网|空调|音量|重启|关机)"),
+    re.compile(r"(路线|导航|怎么走|订票|机票|酒店|餐厅|银行|快递|订单|淘宝)"),
+    re.compile(r"(挂号|医院预约|看病)"),
+    re.compile(r"(翻译|新闻|股票|比赛|球队|数学题)"),
+    re.compile(r"(推荐.{0,8}(电影|剧|书|音乐)|看什么(电影|剧))"),
+)
+_FAMILY_SUBJECTS = (
+    "爸爸", "父亲", "妈妈", "母亲", "爷爷", "祖父", "奶奶", "祖母",
+    "哥哥", "兄长", "弟弟", "妹妹", "孩子", "儿子", "女儿",
+    "家里", "我家", "家人", "老婆", "老公", "猫", "狗",
+)
+
+
+def _is_generic_intent(query):
+    """True=纯通用任务问句，不该召回家庭事实。零 token、纯规则。"""
+    q = str(query or "")
+    if not q:
+        return False
+    if any(s in q for s in _FAMILY_SUBJECTS):
+        return False
+    return any(p.search(q) for p in _GENERIC_INTENT_PATTERNS)
+
 
 def _has_neg(text):
     t = text or ""
@@ -150,6 +179,20 @@ class FamilyRAG:
         # 开启 keep_both/merge/override 时检测即自动决议，但保留 conflict=True 以维持可观测性。
         # 零 token：仅本地标记，不调 LLM、不静默覆盖（override=软淘汰对端，不删、可回退）。
         self.conflict_auto_resolve = (cfg.get("conflict_auto_resolve") or "off")
+        # 通用意图门：默认开，挡共享词误召回；可通过 FamilyRAG.intent_gate=false 关闭。
+        self.intent_gate = bool(cfg.get("intent_gate", True))
+        # 时间衰减（行业"遗忘曲线"的零 token 版）：只调检索排序，不改/不删事实。
+        _decay = (cfg.get("decay") or {}) or {}
+        self.decay_enabled = bool(_decay.get("enabled", False))
+        self.decay_half_life_days = max(1.0, float(_decay.get("half_life_days", 180)))
+        self.decay_floor = min(1.0, max(0.0, float(_decay.get("floor", 0.25))))
+        # 11月范式·卡位C 记忆可信层：每条事实打 provenance（explicit 用户明说 / inferred 模型抽取）
+        # + confidence。只加元数据、不改召回排序（零行为变化），供管理 API / 导出 / 审计区分
+        # "用户明说的事实"与"模型推断的结论"——Anthropic 11月与斯坦福报告均要求二者严格区分。
+        # 默认 inferred_confidence=0.6（抽取结论降权展示），explicit 恒为 1.0。
+        _prov = (cfg.get("provenance") or {}) or {}
+        self.provenance_enabled = bool(_prov.get("enabled", True))
+        self.inferred_confidence = min(1.0, max(0.0, float(_prov.get("inferred_confidence", 0.6))))
         self.extract_llm_block = (
             ext.get("llm")
             or (config.get("selected_module", {}) or {}).get("LLM")
@@ -209,9 +252,17 @@ class FamilyRAG:
             return data
 
     # ---- 录入（内部/抽取调用） ----
-    def add_fact(self, device_id, content, category="", tags=None):
-        """录入/更新一条家庭事实（供对话抽取调用）。返回是否成功写入。"""
-        return self.upsert_fact(device_id, content, category, tags) is not None
+    def add_fact(self, device_id, content, category="", tags=None,
+                 provenance="explicit", source_query=""):
+        """录入/更新一条家庭事实（供对话抽取调用）。返回是否成功写入。
+
+        provenance: explicit=用户明说 / inferred=模型抽取（默认 explicit 保持旧行为）。
+        source_query: inferred 时记录触发抽取的原始问句（截断），供审计溯源。
+        """
+        return self.upsert_fact(
+            device_id, content, category, tags,
+            provenance=provenance, source_query=source_query,
+        ) is not None
 
     # ---- 矛盾自检测（自进化②，纯本地零 token） ----
     def detect_conflicts(self, new_vec, new_content, new_id, facts):
@@ -255,6 +306,11 @@ class FamilyRAG:
             "ts": f.get("ts", 0),
             "weight": f.get("weight", 1.0),
             "active": f.get("active", True),
+            "pending_correction": bool(f.get("pending_correction", False)),
+            "source_query": f.get("source_query", ""),
+            # 记忆可信层：明说 vs 抽取的来源与可信度（旧事实无此字段时回落 explicit/1.0）
+            "provenance": f.get("provenance", "explicit"),
+            "confidence": f.get("confidence", 1.0),
             "conflict": bool(f.get("conflict", False)),
             "conflict_with": list(f.get("conflict_with", []) or []),
             "superseded_by": f.get("superseded_by", ""),
@@ -271,6 +327,17 @@ class FamilyRAG:
             facts = [self._clean_fact(f) for f in data.get("facts", [])]
             facts.sort(key=lambda x: x.get("ts", 0), reverse=True)
             return facts
+        except Exception:
+            return []
+
+    def list_pending_corrections(self, device_id):
+        """纠错记忆闭环：列出待人工复核的纠错候选（pending_correction=True）。
+
+        供复核 API / 管理界面消费；候选 active=False、不进正式召回，只有经
+        ``approve_correction`` 显式转正才生效。任何异常返回 []。零 token。
+        """
+        try:
+            return [f for f in self.list_facts(device_id) if f.get("pending_correction")]
         except Exception:
             return []
 
@@ -385,11 +452,13 @@ class FamilyRAG:
             logger.bind(tag=TAG).warning(f"家庭知识冲突消解失败: {e}")
             return False
 
-    def upsert_fact(self, device_id, content, category="", tags=None):
+    def upsert_fact(self, device_id, content, category="", tags=None,
+                    provenance="explicit", source_query=""):
         """主动录入/更新一条家庭事实。返回完整条目 dict（含 id）或 None（失败/内容过短）。
 
         相同 content 的 sha1 相同 => 视为同一条，更新其 category/tags/vec/ts/weight（不新增副本）；
         不同 content 各自独立。供小程序「家庭知识」管理页调用。
+        provenance=explicit（用户明说，confidence=1.0）/ inferred（模型抽取，confidence 取配置）。
         """
         did = normalize_device_id(device_id)
         if not self.enabled:
@@ -412,6 +481,12 @@ class FamilyRAG:
         if isinstance(tags, str):
             tags = [t.strip() for t in tags.split(",") if t.strip()]
         tags = list(tags or [])
+        # 记忆可信层：explicit 恒 1.0；inferred 取配置降权。非法值一律回落 explicit。
+        prov = str(provenance or "explicit").lower()
+        if prov not in ("explicit", "inferred"):
+            prov = "explicit"
+        conf = 1.0 if prov == "explicit" else self.inferred_confidence
+        src_q = str(source_query or "")[:200]
         now = int(time.time())
         try:
             with self._io_lock:
@@ -425,6 +500,14 @@ class FamilyRAG:
                     existing["tags"] = list(tags)
                     existing["vec"] = vec
                     existing["emb_type"] = self._emb_type
+                    # 可信层：明说优先于抽取——若该事实此前是 inferred，被用户明说覆盖时升级为 explicit。
+                    # 反向不降级（已有 explicit 不会被 inferred 抽取覆盖成低可信）。
+                    old_prov = str(existing.get("provenance", "explicit")).lower()
+                    if prov == "explicit" or old_prov == "inferred":
+                        existing["provenance"] = prov
+                        existing["confidence"] = conf
+                        if src_q:
+                            existing["source_query"] = src_q
                     fact = existing
                 else:
                     fact = {
@@ -436,7 +519,11 @@ class FamilyRAG:
                         "emb_type": self._emb_type,
                         "ts": now,
                         "weight": 1.0,
+                        "provenance": prov,
+                        "confidence": conf,
                     }
+                    if src_q:
+                        fact["source_query"] = src_q
                     facts.append(fact)
                     # ── 矛盾自检测（仅新插入时跑；更新已有事实跳过）──
                     conflicts = self.detect_conflicts(vec, content, fid, facts)
@@ -501,6 +588,136 @@ class FamilyRAG:
         except Exception as e:
             logger.bind(tag=TAG).warning(f"家庭知识写入失败: {e}")
             return None
+
+    def add_pending_correction(self, device_id, content, source_query=""):
+        """纠错记忆闭环（P4 延伸）：写入一条**待核纠错事实**，不进正式召回。
+
+        与 upsert_fact 的区别（关键）：
+          - 强制 ``active=False`` → ``retrieve`` 过滤掉，绝不污染对客 prompt 注入；
+          - 带 ``pending_correction=True`` + ``source_query`` → 供人工复核来源；
+          - 仍跑 detect_conflicts → 与旧事实形成矛盾对，走既有 ``get_conflicts`` /
+            ``resolve_conflict`` 处置链（P1 消费者由此有数据源）。
+        转正由 ``approve_correction`` 显式完成；本方法绝不自动采信用户纠错为事实。
+        零 token（复用已算 embedding + 本地启发式）。异常返回 None。
+        """
+        did = normalize_device_id(device_id)
+        if not self.enabled:
+            return None
+        content = (content or "").strip()
+        if len(content) < 2:
+            return None
+        fid = "corr_" + hashlib.sha1(content.encode("utf-8")).hexdigest()[:16]
+        try:
+            vec = self.embedding.embed([content])[0]
+        except Exception:
+            return None
+        if not vec or all(float(x) == 0.0 for x in vec):
+            return None
+        now = int(time.time())
+        try:
+            with self._io_lock:
+                data = self._get_mem(did)
+                facts = data.setdefault("facts", [])
+                existing = next((f for f in facts if f.get("id") == fid), None)
+                if existing:
+                    # 同一纠错候选重复上报：只刷新时间，不重复插入、不直接转正
+                    existing["ts"] = now
+                    fact = existing
+                else:
+                    fact = {
+                        "id": fid,
+                        "content": content,
+                        "category": "other",
+                        "tags": ["纠错候选"],
+                        "vec": vec,
+                        "emb_type": self._emb_type,
+                        "ts": now,
+                        "weight": 1.0,
+                        "active": False,             # 关键：不进正式召回
+                        "pending_correction": True,  # 关键：标记待核
+                        "source_query": str(source_query or "")[:200],
+                    }
+                    facts.append(fact)
+                # 复用矛盾检测：纠错句含否定词，与旧正向事实易触发 R1 单边否定
+                conflicts = self.detect_conflicts(vec, content, fid, facts)
+                if conflicts:
+                    fact["conflict"] = True
+                    fact["conflict_with"] = list(conflicts)
+                    for cid in conflicts:
+                        ef = next((x for x in facts if x.get("id") == cid), None)
+                        if ef is not None:
+                            ef["conflict"] = True
+                            cw = set(ef.get("conflict_with", []) or [])
+                            cw.add(fid)
+                            ef["conflict_with"] = list(cw)
+                snapshot = copy.deepcopy(data)
+            self._save(did, snapshot)
+            try:
+                METRICS.inc(
+                    "fuguoai_family_rag_corrections_total", labels={"device_id": did}
+                )
+            except Exception:
+                pass
+            logger.bind(tag=TAG).info(
+                f"纠错候选入库(待核) device={did} content='{content}' conflicts={conflicts}"
+            )
+            return self._clean_fact(fact)
+        except Exception as e:
+            logger.bind(tag=TAG).warning(f"纠错候选写入失败: {e}")
+            return None
+
+    def approve_correction(self, device_id, fact_id, supersede=True):
+        """人工确认一条纠错候选转正（零 token，绝不自动调用）。
+
+        - 把 pending 事实 ``active=True``、清 ``pending_correction``；
+        - ``supersede=True`` 时把它的 ``conflict_with`` 对端旧事实软淘汰
+          （active=False + superseded_by，可回退），避免新旧同进 prompt 打架；
+        - 全部清除 conflict 标记并写 resolved 决议。
+        异常返回 False。仅应由人工复核入口（API/管理）显式调用。
+        """
+        if not device_id or not fact_id:
+            return False
+        did = normalize_device_id(device_id)
+        now = int(time.time())
+        try:
+            with self._io_lock:
+                data = self._get_mem(did)
+                facts = data.get("facts", [])
+                target = next((f for f in facts if f.get("id") == fact_id), None)
+                if target is None or not target.get("pending_correction"):
+                    return False  # 只转正待核候选，防止误转正正式事实
+                peers = [f for f in facts if f.get("id") in (target.get("conflict_with") or [])]
+                target["active"] = True
+                target["pending_correction"] = False
+                target["conflict"] = False
+                target["resolved"] = True
+                target["resolution"] = "correction_approved"
+                target["resolved_by"] = "human"
+                target["resolved_at"] = now
+                for p in peers:
+                    p["conflict"] = False
+                    p["resolved"] = True
+                    p["resolution"] = "correction_superseded" if supersede else "correction_kept"
+                    p["resolved_by"] = "human"
+                    p["resolved_at"] = now
+                    if supersede:
+                        p["active"] = False
+                        p["superseded_by"] = fact_id
+                snapshot = copy.deepcopy(data)
+            self._save(did, snapshot)
+            try:
+                METRICS.inc(
+                    "fuguoai_family_rag_corrections_approved_total", labels={"device_id": did}
+                )
+            except Exception:
+                pass
+            logger.bind(tag=TAG).info(
+                f"纠错候选转正 device={did} fact={fact_id} supersede={supersede}"
+            )
+            return True
+        except Exception as e:
+            logger.bind(tag=TAG).warning(f"纠错候选转正失败: {e}")
+            return False
 
     def remove_fact(self, device_id, fact_id):
         """按 id 删除一条家庭知识；返回是否实际删除。"""
@@ -598,9 +815,10 @@ class FamilyRAG:
 
     # ---- 检索 ----
     @staticmethod
-    def _cosine_topk(query_vec, facts, top_k, min_score=0.0, rel_gap=0.0):
+    def _cosine_topk(query_vec, facts, top_k, min_score=0.0, rel_gap=0.0, decay=None):
         """余弦 top-k。min_score/rel_gap 默认 0 = 不过滤（旧行为，零回归）。
 
+        decay: 可选 callable(fact) -> 0..1，用于时间衰减排序；绝不改 fact 本身。
         返回保留的事实列表（按相似度降序，已截断 top_k）。
         """
         q = np.asarray(query_vec, dtype=np.float32)
@@ -619,6 +837,11 @@ class FamilyRAG:
                 continue
             v = v / nv
             sim = float(np.dot(q, v))
+            if decay is not None:
+                try:
+                    sim *= max(0.0, min(1.0, float(decay(f))))
+                except Exception:
+                    pass
             scored.append((sim, f))
         # 排除零重叠（完全不相关）的事实，避免噪声注入 prompt
         scored = [(s, f) for s, f in scored if s > 1e-9]
@@ -645,11 +868,34 @@ class FamilyRAG:
         facts = [f for f in data.get("facts", []) if f.get("active", True)]
         if not facts:
             return []
+        # 通用意图门：天气/时间/设备/导航等任务问句，不注入家庭事实（即使共享词相似）。
+        if self.intent_gate and _is_generic_intent(query):
+            try:
+                METRICS.inc(
+                    "fuguoai_family_rag_filtered_total",
+                    value=float(len(facts)), labels={"device_id": did},
+                )
+            except Exception:
+                pass
+            return []
         try:
             qvec = self.embedding.embed([query])[0]
         except Exception:
             return []
-        top = self._cosine_topk(qvec, facts, self.top_k, self.min_score, self.rel_gap)
+        _decay_fn = None
+        if self.decay_enabled:
+            _now = int(time.time())
+            _half = self.decay_half_life_days
+            _floor = self.decay_floor
+
+            def _decay_fn(f):
+                ts = float(f.get("ts") or _now)
+                age_days = max(0.0, (_now - ts) / 86400.0)
+                return max(_floor, 0.5 ** (age_days / _half))
+
+        top = self._cosine_topk(
+            qvec, facts, self.top_k, self.min_score, self.rel_gap, decay=_decay_fn
+        )
         try:
             METRICS.inc(
                 "fuguoai_family_rag_retrieves_total", labels={"device_id": did}
@@ -738,7 +984,11 @@ class FamilyRAG:
             return 0
         n = 0
         for fa in facts:
-            if self.add_fact(device_id, fa["content"], fa["category"], fa.get("tags")):
+            # 抽取的事实一律标 inferred + 记录触发问句，与管理页/小程序明说录入严格区分。
+            if self.add_fact(
+                device_id, fa["content"], fa["category"], fa.get("tags"),
+                provenance="inferred", source_query=query,
+            ):
                 n += 1
         return n
 

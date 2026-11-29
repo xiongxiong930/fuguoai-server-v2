@@ -100,7 +100,7 @@ class ProactiveStore:
             "max_per_day": DEFAULT_MAX_PER_DAY,
             "quiet_hours": list(QUIET_DEFAULT),
             "topics": [],
-            "triggers": {"time": True, "silence": True, "random": True},
+            "triggers": {"time": True, "silence": True, "random": True, "family": True},
             "allow_external": False,          # 外接触发（PIR/多模态）默认关，需授权
         }
 
@@ -221,13 +221,64 @@ class ProactiveEngine:
                     score=0.5,
                     text="好几天没和你聊天了，最近一切都还顺利吗？"))
 
-        # ③ 随机惊喜（今日未触发才参与）
+        # ③ 家庭记忆触发（我们的差异化：竞品靠摄像头看世界，我们靠关系记忆发现"对不上"）
+        # 零 token：直接读家庭 RAG 的矛盾对/待核纠错，不调 LLM；默认开但 proactive 整体默认关。
+        if cfg["triggers"].get("family", True):
+            groups, pending = [], []
+            try:
+                from fuguoai_core.utils.family_rag import get_family_rag
+                store = get_family_rag()
+                if store is not None:
+                    groups = store.get_conflicts(device_id) or []
+                    pending = store.list_pending_corrections(device_id) or []
+            except Exception:
+                pass
+            for g in groups[:1]:
+                pair = g.get("facts") if isinstance(g, dict) else None
+                if not isinstance(pair, list) or len(pair) < 2:
+                    continue
+                a = str(pair[0].get("content", ""))[:24]
+                b = str(pair[1].get("content", ""))[:24]
+                key = g.get("pair") or [p.get("id", "") for p in pair[:2]]
+                cands.append(Candidate(
+                    reason="family_conflict",
+                    topic="family:" + "|".join(str(x) for x in key[:2]),
+                    score=0.65,
+                    text=f"我记到两件事对不上：「{a}」和「{b}」。哪个是对的？"))
+            if not groups and pending:
+                p = pending[0]
+                cands.append(Candidate(
+                    reason="family_correction",
+                    topic="family:corr:" + str(p.get("id", "")),
+                    score=0.6,
+                    text=f"我想确认一下：{str(p.get('content', ''))[:24]}，是这样吗？"))
+
+        # ④ 随机惊喜（今日未触发才参与）
         if cfg["triggers"].get("random", True):
             if self._store.daily_count_today(device_id, now) == 0 and random.random() < RANDOM_P:
                 cands.append(Candidate(
                     reason="random_surprise", topic="random",
                     score=0.3,
                     text=random.choice(_RANDOM_LINES)))
+
+        # ⑤ 记忆→感知时机门（卡位B）：记忆反过来决定"此刻该不该开口"。
+        # suppress/defer 的候选剔除；downrank 的候选乘分数降权。默认关、零行为变化。
+        if cands:
+            try:
+                from fuguoai_core.utils.memory_timing_gate import evaluate as _gate
+                from fuguoai_core.utils.config_holder import get_config as _gc
+                _gcfg = _gc()
+                kept = []
+                for c in cands:
+                    decision, factor = _gate(_gcfg, device_id, c.reason, c.text or "")
+                    if decision in ("suppress", "defer"):
+                        continue
+                    if decision == "downrank":
+                        c.score = c.score * factor
+                    kept.append(c)
+                cands = kept
+            except Exception:
+                pass
         return cands
 
     # ── 护栏 ──
@@ -274,6 +325,14 @@ class ProactiveEngine:
         if ok:
             self._store.record_said(device_id, cand, text)
             self._publish(device_id, text, cand)
+            # 行动→记忆回写（卡位B）：主动动作发出记 emitted，供后续"用户是否响应"配对。
+            # 默认关（action_memory.enabled=false），try/except 包住，零行为变化。
+            try:
+                from fuguoai_core.utils.action_memory import record_emitted
+                from fuguoai_core.utils.config_holder import get_config as _gc
+                record_emitted(_gc(), device_id, cand.reason, cand.topic)
+            except Exception:
+                pass
         return ok
 
     def _publish(self, device_id, text, cand: Candidate):
@@ -323,8 +382,11 @@ class ProactiveEngine:
 
     def _list_devices(self):
         try:
-            from fuguoai_core.device_access import get_device_binding_store
-            return [d.get("device_id") for d in get_device_binding_store().list_all()
+            # 修复：device_access 导出的是 DeviceBindingStore 类，没有
+            # get_device_binding_store 工厂。旧写法 ImportError 被吞 → 恒返回空，
+            # worker 从不扫描任何设备，自动主动触发完全失效。
+            from fuguoai_core.device_access import DeviceBindingStore
+            return [d.get("device_id") for d in DeviceBindingStore().list_all()
                     if d.get("device_id")]
         except Exception:
             return []

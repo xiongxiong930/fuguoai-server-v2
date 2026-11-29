@@ -223,6 +223,23 @@ def _consume(conn, config, bucket, dev, score_val, names, q):
     except Exception:
         pass
 
+    # ── P4 全局经验采集（自进化聚合层数据源）：仍在后台线程、受 global_experience.enabled
+    #    门控（默认关）、零 token、异常全吞。此前隐式明细用完即弃，这里补上可回溯数据源。
+    try:
+        from fuguoai_core.utils.global_experience import collect as _collect_ge
+        _collect_ge(config, dev, bucket, q, names, score_val)
+    except Exception:
+        pass
+
+    # ── 纠错记忆闭环（P4 延伸）：negation 轮提取待核纠错候选，写家庭 RAG pending 区。
+    #    仍在后台线程、受 correction_loop.enabled 门控（默认关）、零 token、异常全吞。
+    try:
+        if "negation" in names:
+            from fuguoai_core.utils.correction_loop import maybe_capture
+            maybe_capture(config, dev, q, True)
+    except Exception:
+        pass
+
     try:
         conn.logger.bind(tag=TAG).info(
             f"[IMPLICIT] bucket={bucket} score={score_val:.2f} signals={names} q='{(q or '')[:40]}'"

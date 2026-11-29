@@ -1,3 +1,5 @@
+import asyncio
+import json
 from typing import Dict, Any
 
 from fuguoai_core.handle.textMessageHandler import TextMessageHandler
@@ -47,3 +49,22 @@ class SpeakRequestTextMessageHandler(TextMessageHandler):
         conn.logger.bind(tag=TAG).info(
             f"[speak_request] 推流完成 did={did} req={req_id} ok={ok}"
         )
+        # Speaking 卡住兜底（2026-11-29 8818 实证）：固件在"播报间隙"子态收到单次
+        # tts stop 会被忽略（要求 device_state_==Speaking 才转 Listening），推流虽
+        # ok=True 但固件停在"说话中"。复用 abortHandle 已验证的双 stop 范式——
+        # 停止信令后再补发一次，Listening 收到为 no-op（幂等无害），Speaking 收到
+        # 则转 Listening。异常全吞，绝不阻塞主流程。
+        try:
+            _stop = json.dumps(
+                {"type": "tts", "state": "stop", "session_id": conn.session_id}
+            )
+            await conn.safe_send(_stop)
+            await asyncio.sleep(0.2)
+            await conn.safe_send(_stop)
+            conn.logger.bind(tag=TAG).info(
+                f"[speak_request] 补发 tts stop x2 did={did} req={req_id} (Speaking 兜底)"
+            )
+        except Exception as e:
+            conn.logger.bind(tag=TAG).warning(
+                f"[speak_request] 补发 tts stop 失败 did={did} err={e}"
+            )

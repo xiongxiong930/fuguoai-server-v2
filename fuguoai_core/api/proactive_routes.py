@@ -124,12 +124,14 @@ async def handle_trigger(request):
         body = {}
     reason = (body or {}).get("reason") or "manual"
     text = (body or {}).get("text")
+    # 修复：eng 必须在分支外定义。旧写法只在 else 分支赋值，带 text 的强制触发
+    # 会在下方 `await eng.fire(...)` 报 UnboundLocalError（500 fire_failed）。
+    eng = get_proactive_engine()
     if text:
         cand = Candidate(reason=reason, topic=f"manual:{reason}",
                          score=1.0, text=text)
     else:
         # 无文本覆盖：走引擎评估（取当前最优候选），若无非手动候选则用通用兜底
-        eng = get_proactive_engine()
         cands = eng.evaluate(device_id)
         cand = eng.arbitrate(cands) or Candidate(
             reason="manual", topic="manual", score=1.0,
