@@ -104,8 +104,8 @@ class ConnectionRegistry:
         })
         # 多进程分片：发布设备归属，供跨进程下行定位
         try:
-            from fuguoai_core.utils import proc_ipc
-            proc_ipc.publish_device(device_id)
+            from fuguoai_core.utils import device_bus
+            device_bus.publish_device(device_id)
         except Exception:
             pass
 
@@ -130,8 +130,8 @@ class ConnectionRegistry:
             })
             # 多进程分片：撤销设备归属
             try:
-                from fuguoai_core.utils import proc_ipc
-                proc_ipc.unpublish_device(device_id)
+                from fuguoai_core.utils import device_bus
+                device_bus.unpublish_device(device_id)
             except Exception:
                 pass
 
@@ -162,6 +162,27 @@ class ConnectionRegistry:
     def is_online(self, device_id: str) -> bool:
         with self._lock:
             return device_id in self._online
+
+    def get_connection(self, device_id: str):
+        """取该设备当前活跃的连接对象（供配置热切等非发送场景使用）。
+
+        复用 _send.factory（惰性引用连接自身），并校验与 _online 指向同一条连接，
+        避免旧连接迟到断开时误取到已失效实例。设备离线/取不到返回 None。
+        """
+        if not device_id:
+            return None
+        with self._lock:
+            send_rec = self._send.get(device_id)
+            if not send_rec:
+                return None
+            online_rec = self._online.get(device_id)
+            if not _same_conn(online_rec, send_rec):
+                return None
+            factory = send_rec["factory"]
+        try:
+            return factory()
+        except Exception:
+            return None
 
     def snapshot(self, device_id: str):
         with self._lock:
@@ -252,8 +273,8 @@ class ConnectionRegistry:
             if not send_rec:
                 # 多进程分片：本进程无该设备 → 路由到归属 worker 的 inbox
                 try:
-                    from fuguoai_core.utils import proc_ipc
-                    if proc_ipc.route_message(device_id, message):
+                    from fuguoai_core.utils import device_bus
+                    if device_bus.route_message(device_id, message):
                         return True
                 except Exception:
                     pass

@@ -18,6 +18,9 @@ server:
   # 服务器监听地址和端口(Server listening address and port)
   ip: 0.0.0.0
   port: 8000
+  # WS accept 队列深度（阶段1连接层极薄）：瞬时批量建连超过此值会被内核 reset。
+  # 默认 2048；超大规模接入可按需调大。只影响握手排队，不改线协议。
+  backlog: 2048
   # http服务的端口，用于简单OTA接口(单服务部署)，以及视觉分析接口
   http_port: 8003
   # 这个websocket配置是指ota接口向设备发送的websocket地址
@@ -215,6 +218,10 @@ voiceprint:
   # 1:N 采信阈值：Score 为 0~100（官方建议 70 分以上为同一人）。
   # 家庭场景可调低（如 60）以更宽容；越低越易误识。
   similarity_threshold: 70
+  # 腾讯云账号额度耗尽（FailedOperation.UserHasNoFreeAmount）后的本地熔断秒数。
+  # 首次错误保留 ERROR 可观测，冷却期内跳过声纹 API（返回 None，不影响主对话）；
+  # 到点自动放行一次，仍失败则重新熔断。0 = 关闭熔断（恢复旧行为）。
+  quota_error_cooldown_seconds: 3600
   # ── 音色克隆（声音复刻 VoiceClone，一次录音两用）：默认关闭 ──
   # 注册声纹的同时把同一段音频克隆为可复用音色，供 FlowTTS 当 VoiceId 说话。
   # 需先在 TRTC 控制台建应用拿到 SdkAppId，并开启下面开关（复用同一 secret_id/secret_key）。
@@ -449,7 +456,7 @@ TTS:
     secret_id: 你的腾讯云SecretID
     secret_key: 你的腾讯云SecretKey
     region: ap-guangzhou
-    voice: 602003  # 爱小悠(超自然大模型·聊天女声·情感丰富韵律舒适)，支持24k；EdgeTTS 降为兜底
+    voice: 402001  # 云小团(超自然大模型2.0·温柔甜美女声)，自然度远高于 100x 精品音色；设备级可覆盖
     # language: "中文"  # 指定输出语种,如:中文、英语、日语、韩语等,请根据所选音色支持的语言进行设置,不填则默认为中文
     # 以下可不用设置，使用默认设置
     # format: wav  # 音频格式：pcm、wav、mp3

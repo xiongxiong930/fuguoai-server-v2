@@ -143,8 +143,19 @@ class Dialogue:
             return self._dyn_cache_val
 
         dynamic_part = dynamic_template
-        # 替换时间占位符
-        dynamic_part = dynamic_part.replace("{{current_time}}", now_minute)
+        # 时间从动态段前缀移到段尾：HH:MM 分钟级变化若留在 <context> 开头，
+        # 会让整段动态 system 的 DeepSeek 前缀缓存失效。真实 prompt 结构实测：
+        # 时间在前缀跨分钟命中 1280/1976(64.8%)，移到段尾命中 1792/1976(90.7%)，
+        # 多命中 512 token（8 个 64-token 缓存块）。这里先移除占位行，段尾统一追加。
+        _has_time_placeholder = "{{current_time}}" in dynamic_part
+        if _has_time_placeholder:
+            dynamic_part = re.sub(
+                r"^[ \t]*-[ \t]*Current time:[ \t]*\{\{current_time\}\}[ \t]*\r?\n?",
+                "",
+                dynamic_part,
+                flags=re.M,
+            )
+            dynamic_part = dynamic_part.replace("{{current_time}}", "")
 
         # 填充记忆
         if memory_str is not None:
@@ -174,6 +185,10 @@ class Dialogue:
                 dynamic_part += "\n</speakers_info>"
         except Exception:
             pass
+
+        # 真实时间放动态段末尾：既不丢失时间语义，又不让分钟变化污染前缀缓存。
+        if _has_time_placeholder:
+            dynamic_part = dynamic_part.rstrip() + f"\n- Current time: {now_minute}\n"
 
         self._dyn_cache_key = key
         self._dyn_cache_val = dynamic_part

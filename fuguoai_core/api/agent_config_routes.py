@@ -40,6 +40,33 @@ from fuguoai_core.utils.util import normalize_device_id
 TAG = "agent_config_routes"
 logger = logging.getLogger(TAG)
 
+
+def _trigger_hot_reload(device_id: str) -> dict:
+    """写库后尝试热切在线连接的设备配置。
+
+    设备离线时返回 reconnect_required=True（下次建连天然读新配置）；在线时调用
+    conn.request_config_reload() 原地更新，无需断线重连。任何异常都降级为"需重连"，
+    绝不影响写库成功的主流程。
+    """
+    default = {"hot_reload": False, "reconnect_required": True, "detail": "设备离线或热切不可用，下次连接生效"}
+    try:
+        from fuguoai_core.utils.connection_registry import get_connection_registry
+        conn = get_connection_registry().get_connection(device_id)
+    except Exception:
+        conn = None
+    if conn is None:
+        return default
+    try:
+        r = conn.request_config_reload() or {}
+        return {
+            "hot_reload": bool(r.get("hot_reload")),
+            "reconnect_required": bool(r.get("reconnect_required")),
+            "detail": r.get("reason", ""),
+        }
+    except Exception as e:
+        default["detail"] = f"热切失败，下次连接生效: {e}"
+        return default
+
 _SPEED_MIN, _SPEED_MAX = 0.5, 2.0
 _VOL_MIN, _VOL_MAX = 0.0, 1.0
 _WAKEUP_MAX = 100
@@ -244,10 +271,20 @@ async def handle_put(request):
     if "device_name" in cleaned:
         DeviceBindingStore().set_device_name(device_id, cleaned["device_name"])
 
+    # 写库后尝试热切在线连接：applied 仅表示"已保存"，是否立即生效看 hot_reload/reconnect_required。
+    hot = _trigger_hot_reload(device_id)
     return _add_cors(
         request,
         web.json_response(
-            {"device_id": device_id, "updated_at": row["updated_at"], "applied": True},
+            {
+                "device_id": device_id,
+                "updated_at": row["updated_at"],
+                "applied": True,  # 兼容旧前端：表示配置已成功保存
+                "saved": True,
+                "hot_reload": hot["hot_reload"],
+                "reconnect_required": hot["reconnect_required"],
+                "detail": hot["detail"],
+            },
             dumps=_dumps,
         ),
     )
@@ -266,9 +303,19 @@ async def handle_delete(request):
         return _add_cors(request, _err(403, "无权限操作该设备"))
 
     get_agent_config_store().delete_config(device_id)
+    hot = _trigger_hot_reload(device_id)
     return _add_cors(
         request,
-        web.json_response({"device_id": device_id, "restored": "global_default"}, dumps=_dumps),
+        web.json_response(
+            {
+                "device_id": device_id,
+                "restored": "global_default",
+                "hot_reload": hot["hot_reload"],
+                "reconnect_required": hot["reconnect_required"],
+                "detail": hot["detail"],
+            },
+            dumps=_dumps,
+        ),
     )
 
 

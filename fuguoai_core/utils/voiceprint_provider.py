@@ -18,7 +18,9 @@
 - 说话人登记（注册）经 admin HTTP 接口触发，registry 落盘
   $FUGUOAI_DATA_DIR/voiceprint_registry.json（group_id -> [{voiceprint_id, name}]）；
 - 全程 aiohttp 异步驱动，模块不依赖同步 requests（演进 R2 不变式）；
-- 所有网络异常降级为「禁用 / 返回 None / 返回错误」，不冻结事件循环。
+- 所有网络异常降级为「禁用 / 返回 None / 返回错误」，不冻结事件循环；
+- 额度耗尽（FailedOperation.UserHasNoFreeAmount）触发进程级 TTL 熔断：首次 ERROR，
+  冷却期直接跳过 API，避免每轮对话重试同一失败调用；TTL 到点自动放行一次再判定。
 """
 
 import asyncio
@@ -51,6 +53,12 @@ _VP_HOST = "asr.tencentcloudapi.com"
 _DATA_DIR = os.environ.get("FUGUOAI_DATA_DIR", "/opt/fuguoai-server/data")
 _REGISTRY_PATH = os.path.join(_DATA_DIR, "voiceprint_registry.json")
 
+# 腾讯云账号额度耗尽后，同一轮对话会每轮重试同一个失败 API（canary 真设备日志实证）。
+# 这里做进程级 TTL 熔断：首次错误保留 ERROR 可观测，冷却期内直接跳过 API，
+# 避免刷屏 + 无谓 HTTPS 往返。TTL 到点自动放行一次，失败则重新熔断。
+_DEFAULT_QUOTA_COOLDOWN_SECONDS = 3600.0
+_QUOTA_ERROR_CODES = {"FailedOperation.UserHasNoFreeAmount"}
+
 # 腾讯云「声音复刻」(VoiceClone) 接入点：TRTC 产品族，独立于说话人识别(asr)。
 # 复用同一 secret_id/secret_key 即可调用（你已在用腾讯 ASR/说话人识别）。
 _TRTCC_API_URL = "https://trtc.tencentcloudapi.com"
@@ -74,6 +82,19 @@ class VoiceprintProvider:
         # Score 为 0~100，官方建议 70 分以上为同一人；可在 config 调低以更宽容
         self.similarity_threshold = float(config.get("similarity_threshold", 70.0))
         self.enabled = bool(self.secret_id and self.secret_key and self.group_id)
+
+        # 额度耗尽熔断（进程级，provider 是单例，状态天然进程内共享）。
+        # quota_error_cooldown_seconds <= 0 表示显式关闭熔断，保持旧行为。
+        try:
+            _cooldown = float(config.get(
+                "quota_error_cooldown_seconds", _DEFAULT_QUOTA_COOLDOWN_SECONDS
+            ))
+        except (TypeError, ValueError):
+            _cooldown = _DEFAULT_QUOTA_COOLDOWN_SECONDS
+        self.quota_error_cooldown_seconds = max(0.0, _cooldown)
+        self._quota_breaker_until = 0.0
+        self._quota_breaker_reason = ""
+        self._quota_breaker_lock = threading.Lock()
 
         # 音色克隆（声音复刻 VoiceClone）开关与 TRTC 依赖。
         # 复用同一 secret_id/secret_key；额外需要 TRTC SdkAppId。
@@ -100,6 +121,54 @@ class VoiceprintProvider:
             logger.bind(tag=TAG).warning(
                 "声纹识别(腾讯云)未启用：缺少 secret_id/secret_key/group_id 配置"
             )
+
+    # ── 额度耗尽熔断（零额外依赖，仅内存） ──
+    @staticmethod
+    def _is_quota_error_code(code) -> bool:
+        code = str(code or "").strip()
+        if not code:
+            return False
+        return code in _QUOTA_ERROR_CODES or "NoFreeAmount" in code
+
+    @classmethod
+    def _is_quota_error_text(cls, text) -> bool:
+        text = str(text or "")
+        if not text:
+            return False
+        if "UserHasNoFreeAmount" in text or "NoFreeAmount" in text:
+            return True
+        return any(code in text for code in _QUOTA_ERROR_CODES)
+
+    def _quota_breaker_remaining(self) -> float:
+        with self._quota_breaker_lock:
+            return max(0.0, self._quota_breaker_until - time.monotonic())
+
+    def _on_quota_error(self, reason: str) -> bool:
+        """记录一次额度耗尽错误；首次/重新熔断返回 True，冷却期内返回 False。"""
+        if self.quota_error_cooldown_seconds <= 0:
+            return False
+        now = time.monotonic()
+        with self._quota_breaker_lock:
+            if self._quota_breaker_until > now:
+                return False
+            self._quota_breaker_until = now + self.quota_error_cooldown_seconds
+            self._quota_breaker_reason = str(reason or "")
+            cooldown = self.quota_error_cooldown_seconds
+        logger.bind(tag=TAG).error(
+            f"声纹额度耗尽，本地熔断 {cooldown:.0f}s（期间跳过腾讯云声纹 API）: {reason}"
+        )
+        return True
+
+    def quota_breaker_status(self) -> Dict:
+        """给运维/测试看的熔断状态（不改状态）。"""
+        remaining = self._quota_breaker_remaining()
+        return {
+            "enabled": self.quota_error_cooldown_seconds > 0,
+            "active": remaining > 0,
+            "remaining_seconds": round(remaining, 3),
+            "cooldown_seconds": self.quota_error_cooldown_seconds,
+            "reason": self._quota_breaker_reason if remaining > 0 else "",
+        }
 
     # ── TC3-HMAC-SHA256 手写签名（与 tencent.py 同源，纯 CPU 不阻塞） ──
     def _sign(self, action: str, request_body: str,
@@ -187,7 +256,11 @@ class VoiceprintProvider:
         resp_obj = j.get("Response", {})
         if "Error" in resp_obj:
             err = resp_obj["Error"]
-            raise IOError(f"API错误 {err.get('Code')}: {err.get('Message')}")
+            code = str(err.get("Code") or "")
+            msg = str(err.get("Message") or "")
+            if self._is_quota_error_code(code) or self._is_quota_error_text(msg):
+                self._on_quota_error(f"{code}: {msg}")
+            raise IOError(f"API错误 {code}: {msg}")
         return resp_obj
 
     # ── 腾讯云「声音复刻」(TRTC VoiceClone)：独立 product/service ──
@@ -320,6 +393,12 @@ class VoiceprintProvider:
         if not self.enabled:
             logger.bind(tag=TAG).debug("声纹识别未启用，跳过识别")
             return None
+        remain = self._quota_breaker_remaining()
+        if remain > 0:
+            logger.bind(tag=TAG).debug(
+                f"声纹额度耗尽熔断中(剩余 {remain:.0f}s)，跳过 1:N 识别"
+            )
+            return None
         # 取内存快照（避免持锁跨 await）
         with self._registry_lock:
             candidates = list(self.speakers)
@@ -339,7 +418,13 @@ class VoiceprintProvider:
         try:
             r = await self._call("VoicePrintGroupVerify", params)
         except Exception as e:
-            logger.bind(tag=TAG).error(f"1:N 声纹识别调用失败: {e}")
+            text = str(e)
+            if self._is_quota_error_text(text):
+                # 首次/冷却期满会由 _on_quota_error 打 ERROR；冷却期内仅 debug，
+                # 不再每轮刷同一条 FailedOperation.UserHasNoFreeAmount。
+                self._on_quota_error(text)
+            else:
+                logger.bind(tag=TAG).error(f"1:N 声纹识别调用失败: {e}")
             return None
 
         tops = (r.get("Data") or {}).get("VerifyTops") or []

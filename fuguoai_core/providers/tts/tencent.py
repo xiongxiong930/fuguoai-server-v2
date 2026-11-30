@@ -28,8 +28,11 @@ class TTSProvider(TTSProviderBase):
         ("ttsRate", "speed", -2, 6, 0, lambda v: round(float(v), 2)),
     ]
 
-    # 腾讯云标准音色数字 ID；设备私有配置若带入 Edge 风格字符串 voice，回落此值
-    DEFAULT_VOICE = 1005  # 智莉，最接近 Edge 晓晓音色
+    # 腾讯云超自然大模型 2.0 音色（官方实时合成音色表 2026-11-04）；
+    # 设备私有配置若带入 Edge 风格字符串 voice，回落此值。
+    # 不用 1005 等精品/标准音色：实测机械感强；402001 云小团(温柔甜美女声)自然度最高
+    # 且首包实测与标准音色持平（454-474ms），官方支持 8k/16k/24k。
+    DEFAULT_VOICE = 402001  # 云小团，超自然大模型 2.0 温柔甜美女声
 
     def __init__(self, config, delete_audio_file):
         super().__init__(config, delete_audio_file)
@@ -102,13 +105,19 @@ class TTSProvider(TTSProviderBase):
             return TTSProvider.DEFAULT_VOICE
 
     def _resolve_sample_rate(self):
-        """超自然大模型/大模型音色(5xxxxx/6xxxxx)支持 24k，标准/精品仅 8k/16k。
+        """超自然大模型系列支持 24k，标准/精品仅 8k/16k。
 
+        官方实时合成音色表（2026-11-04）：
+        - 超自然大模型 2.0：402xxx/403xxx/404xxx（云晓芙/云小团/云大围等）支持 8k/16k/24k；
+        - 超自然大模型：502xxx/602xxx/603xxx（智小柔/爱小悠等）支持 24k；
+        - 大模型：501xxx 支持 24k。
         设备采样率常为 24000，超自然音色直接给 24k 避免降采样损失音质；
-        其余音色按腾讯云约束钳 16000，否则 InvalidParameterValue 致整段静音。
+        其余音色（100x 精品/标准）按腾讯云约束钳 16000，否则 InvalidParameterValue 致整段静音。
         """
         sr = self.conn.sample_rate if self.conn else 16000
-        if isinstance(self.voice, int) and 500000 <= self.voice < 700000:
+        if isinstance(self.voice, int) and (
+            400000 <= self.voice < 700000  # 4xxxxx 超自然2.0 / 5xxxxx / 6xxxxx
+        ):
             return sr if sr <= 24000 else 24000
         return sr if sr <= 16000 else 16000
 

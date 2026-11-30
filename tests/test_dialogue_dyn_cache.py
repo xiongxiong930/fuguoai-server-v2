@@ -36,11 +36,21 @@ TEMPLATE = (
 )
 
 
-def _legacy_render(dynamic_part, memory_str, voiceprint_config):
-    """旧内联实现的逐行复刻，作为等价性对照真值。"""
-    dynamic_part = dynamic_part.replace(
-        "{{current_time}}", datetime.now(timezone(timedelta(hours=8))).strftime("%H:%M")
-    )
+def _expected_render(dynamic_part, memory_str, voiceprint_config):
+    """当前契约逐行复刻：时间占位从前缀移除，真实时间统一追加到动态段末尾。
+
+    DeepSeek 前缀缓存按 64-token 块工作；HH:MM 分钟级变化留在 <context> 开头
+    会让整段动态 system 前缀失效。真实 prompt 实测跨分钟命中
+    1280/1976(64.8%) → 移到末尾 1792/1976(90.7%)，多命中 512 token。
+    """
+    now_minute = datetime.now(timezone(timedelta(hours=8))).strftime("%H:%M")
+    has_time = "{{current_time}}" in dynamic_part
+    if has_time:
+        dynamic_part = re.sub(
+            r"^[ \t]*-[ \t]*Current time:[ \t]*\{\{current_time\}\}[ \t]*\r?\n?",
+            "", dynamic_part, flags=re.M,
+        )
+        dynamic_part = dynamic_part.replace("{{current_time}}", "")
     if memory_str is not None:
         dynamic_part = re.sub(
             r"<memory>.*?</memory>",
@@ -64,6 +74,8 @@ def _legacy_render(dynamic_part, memory_str, voiceprint_config):
             dynamic_part += "\n</speakers_info>"
     except:
         pass
+    if has_time:
+        dynamic_part = dynamic_part.rstrip() + f"\n- Current time: {now_minute}\n"
     return dynamic_part
 
 
@@ -79,13 +91,13 @@ def test_equivalence():
     for mem, vp in cases:
         d = Dialogue()
         got = d._render_dynamic_part(TEMPLATE, mem, vp)
-        want = _legacy_render(TEMPLATE, mem, vp)
+        want = _expected_render(TEMPLATE, mem, vp)
         if got != want:
             ok = False
-            check("等价性", False, f"mem={mem!r} vp={vp!r}\n got={got!r}\nwant={want!r}")
+            check("新契约", False, f"mem={mem!r} vp={vp!r}\n got={got!r}\nwant={want!r}")
             break
     if ok:
-        check("等价性-5组输入与旧实现字节级一致", True)
+        check("新契约-5组输入与段尾时间实现一致", True)
 
 
 def test_memo_hit():
@@ -114,6 +126,33 @@ def test_invalidation():
     )
 
 
+REAL_CONTEXT = (
+    "<context>\n"
+    "[Important: The following info is provided in real time]\n"
+    "- Current time: {{current_time}}\n"
+    "- Today's date: 2026-11-30 (星期一)\n"
+    "<memory>\n(空)\n</memory>\n"
+    "用户今天刚放学。\n"
+    "</context>\n"
+)
+
+
+def test_time_relocated_to_tail_for_prefix_cache():
+    """时间不得留在 <context> 前缀，否则跨分钟动态段整段缓存失效。"""
+    d = Dialogue()
+    out = d._render_dynamic_part(REAL_CONTEXT, None, None)
+    now_minute = datetime.now(timezone(timedelta(hours=8))).strftime("%H:%M")
+    ctx_end = out.index("</context>")
+    time_pos = out.rfind(f"- Current time: {now_minute}")
+    check(
+        "时间从动态段前缀移到段尾",
+        "{{current_time}}" not in out
+        and time_pos > ctx_end
+        and now_minute not in out[:ctx_end],
+        f"ctx_end={ctx_end} time_pos={time_pos}",
+    )
+
+
 def test_full_dialogue_structure():
     d = Dialogue()
     d.put(Message(role="system", content="你是助手。" + TEMPLATE))
@@ -135,6 +174,7 @@ if __name__ == "__main__":
     test_equivalence()
     test_memo_hit()
     test_invalidation()
+    test_time_relocated_to_tail_for_prefix_cache()
     test_full_dialogue_structure()
     failed = [n for n, c in _results if not c]
     if failed:

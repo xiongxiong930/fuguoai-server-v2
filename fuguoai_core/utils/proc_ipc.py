@@ -8,6 +8,7 @@
   - 设备上线：publish_device(device_id) → 写 data/.ipc/devices/<hash>.json
     内容 {"device_id":..., "wid":..., "ts":...}；原子替换，flock 保护。
   - 设备下线：unpublish_device(device_id, wid) → 仅当归属自己才删（防 A 下线误删 B 重连）。
+  - 归属续期：touch_device(device_id) → 文件归属无 TTL，仅确认仍归本 worker（no-op 语义）。
   - 跨进程发送：route_message(device_id, message) → 查归属 wid；
     若非自己，写 data/.ipc/inbox-<wid>/<seq>-<rand>.json。
   - 每个 worker 起后台线程 poll_inbox()，轮询自己的 inbox，
@@ -113,6 +114,13 @@ def owner_of(device_id: str) -> Optional[str]:
         return str(doc.get("wid")) if doc else None
     except Exception:
         return None
+
+
+def touch_device(device_id: str) -> bool:
+    """文件归属无 TTL，无需续期；仅确认归属仍是本 worker。"""
+    if not _ENABLED or not device_id:
+        return False
+    return owner_of(device_id) == str(_WID)
 
 
 def route_message(device_id: str, message: Any) -> bool:

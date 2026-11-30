@@ -10,7 +10,7 @@ import asyncio
 import json
 import os
 import sys
-from unittest.mock import patch, Mock
+from unittest.mock import patch, Mock, AsyncMock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -23,6 +23,7 @@ def _make_provider():
         "appid": 1234567890,
         "secret_id": "AKIDtest",
         "secret_key": "secretkey",
+        # 显式使用超自然音色验证 24k 流式路径；后端默认已改为 402001（云小团·超自然2.0）
         "voice": 602003,
         "region": "ap-guangzhou",
         "output_dir": "tmp/",
@@ -76,7 +77,7 @@ def test_stream_hands_pcm_to_callback():
 
     pcm_chunks = [b"\x00\x01\x02\x03" * 200, b"\x04\x05\x06\x07" * 200]
     ws = _FakeWS(_handshake_then_pcm_then_final(pcm_chunks))
-    with patch("fuguoai_core.providers.tts.tencent.websockets.connect", new=Mock(return_value=ws)):
+    with patch("fuguoai_core.providers.tts.tencent.websockets.connect", new=AsyncMock(return_value=ws)):
         asyncio.run(p.text_to_stream("你好，流式测试。", cb))
     assert received == pcm_chunks, "PCM 应逐块原样回调"
     # 发出的指令：先 ACTION_SYNTHESIS 再 ACTION_COMPLETE
@@ -95,7 +96,7 @@ def test_stream_url_contains_action_and_signature():
 
     pcm = [b"\x00\x01" * 100]
     ws = _FakeWS(_handshake_then_pcm_then_final(pcm))
-    with patch("fuguoai_core.providers.tts.tencent.websockets.connect", new=Mock(return_value=ws)) as m:
+    with patch("fuguoai_core.providers.tts.tencent.websockets.connect", new=AsyncMock(return_value=ws)) as m:
         asyncio.run(p.text_to_stream("测试", lambda x: None))
         # connect 被调用时第一个位置参是 url
         url = m.call_args[0][0]
@@ -108,12 +109,29 @@ def test_stream_handshake_error_raises():
     p = _make_provider()
     msgs = [json.dumps({"code": 10003, "message": "auth fail"})]
     ws = _FakeWS(msgs)
-    with patch("fuguoai_core.providers.tts.tencent.websockets.connect", new=Mock(return_value=ws)):
+    with patch("fuguoai_core.providers.tts.tencent.websockets.connect", new=AsyncMock(return_value=ws)):
         try:
             asyncio.run(p.text_to_stream("测试", lambda x: None))
             raise AssertionError("应抛异常")
         except RuntimeError as e:
             assert "握手失败" in str(e), str(e)
+
+
+def test_sample_rate_super_natural_2():
+    """超自然大模型2.0(4xxxxx)与超自然大模型(5xxxxx/6xxxxx)走 24k；精品/标准(100x)钳 16k。"""
+    for voice, expect in [
+        (402001, 24000),   # 云小团 · 超自然大模型2.0（新默认）
+        (402000, 24000),   # 云晓芙 · 超自然大模型2.0
+        (602003, 24000),   # 爱小悠 · 超自然大模型
+        (502001, 24000),   # 智小柔 · 超自然大模型
+        (101001, 16000),   # 智瑜 · 精品音色
+        (1005, 16000),     # 智莉 · 标准音色
+    ]:
+        p = _make_provider()
+        p.voice = voice
+        p.conn = type("C", (), {"sample_rate": 24000})()
+        assert p._resolve_sample_rate() == expect, f"voice={voice} 采样率应为 {expect}"
+    print("PASS sample_rate_super_natural_2")
 
 
 def test_stream_pcm_to_opus_pipeline():
@@ -136,5 +154,6 @@ if __name__ == "__main__":
     test_stream_hands_pcm_to_callback()
     test_stream_url_contains_action_and_signature()
     test_stream_handshake_error_raises()
+    test_sample_rate_super_natural_2()
     test_stream_pcm_to_opus_pipeline()
     print("ALL TENCENT STREAM TESTS PASSED")

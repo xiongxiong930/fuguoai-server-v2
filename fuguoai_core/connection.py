@@ -167,6 +167,11 @@ class ConnectionHandler:
     ):
         self.common_config = config
         self.config = copy.deepcopy(config)
+        # 设备配置热切：保存未叠加设备覆盖层的全局基线。小程序改音色后写库+API 触发
+        # request_config_reload()，从这份基线重新 merge，避免覆盖层二次叠加（prompt/唤醒词重复）。
+        self._base_config = copy.deepcopy(config)
+        # 热切只改 TTS 实例属性（voice/speed/volume），不重建实例、不碰常驻线程，
+        # 故不影响当前正在播放的音频缓冲；下一轮合成自动读到新属性。
         self.session_id = str(uuid.uuid4())
         # 连接实例身份：session_id 由固件在 hello 里带上，实测设备会对主对话 WS 与
         # intercom 音频 WS 复用同一值，导致 connection_registry 无法区分新旧连接。
@@ -1552,6 +1557,112 @@ class ConnectionHandler:
         self.prompt = prompt
         self.dialogue.update_system_message(self.prompt)
 
+    def request_config_reload(self) -> dict:
+        """热切设备级配置（小程序改音色/语速/音量后由 API 触发）。
+
+        设计取舍（实证优先）：
+        - 不重建 TTS 实例：其常驻线程绑在本连接的 stop_event 上，重建会泄漏旧线程，
+          且可能打断正在播放的音频。改为**原地更新实例属性**——Tencent/Edge/FlowTTS
+          每次合成都从 self.voice/self.speed/self.volume 读取，下一轮自动生效。
+        - 从 _base_config（未叠加覆盖层的基线）重新 merge，避免 prompt/唤醒词二次叠加。
+        - 只在主事件循环调用；属性赋值是原子操作，与 TTS 工作线程无锁竞争风险。
+        - provider 切换（如 EdgeTTS→TencentTTS）无法原地换实例：标记需重连，诚实返回。
+
+        Returns:
+            dict: applied / hot_reload / reconnect_required / reason
+        """
+        result = {
+            "applied": False,
+            "hot_reload": False,
+            "reconnect_required": False,
+            "reason": "",
+        }
+        if not self.device_id:
+            result["reason"] = "设备未绑定，跳过热切"
+            return result
+        try:
+            new_cfg = copy.deepcopy(self._base_config)
+            from fuguoai_core.utils.agent_config_overlay import apply_device_overlay
+            apply_device_overlay(new_cfg, self.device_id)
+        except Exception as e:
+            result["reason"] = f"重新加载设备配置失败: {e}"
+            self.logger.bind(tag=TAG).warning(f"[cfg-reload] {result['reason']}")
+            return result
+
+        old_sel = (self.config.get("selected_module") or {}).get("TTS")
+        new_sel = (new_cfg.get("selected_module") or {}).get("TTS")
+        # provider 变化：实例类型不同，原地换不了 → 诚实告知需重连。
+        if old_sel != new_sel:
+            result["applied"] = True
+            result["reconnect_required"] = True
+            result["reason"] = f"TTS 服务商变更({old_sel}→{new_sel})，下一轮对话自动重连生效"
+            self.logger.bind(tag=TAG).info(f"[cfg-reload] {result['reason']}")
+            return result
+
+        # 同 provider：原地更新 TTS 实例属性（下一轮合成生效）。
+        provider = new_sel
+        new_tts_cfg = (new_cfg.get("TTS") or {}).get(provider) or {}
+        tts_inst = getattr(self, "tts", None)
+        updated = []
+        voice_needs_reconnect = False
+        if tts_inst is not None:
+            if "voice" in new_tts_cfg and hasattr(tts_inst, "voice"):
+                old_v = getattr(tts_inst, "voice")
+                new_v = new_tts_cfg["voice"]
+                # 数字 VoiceType 与原值类型一致才热切；字符串/数字混用（如 Edge 音色↔腾讯
+                # VoiceType）原地赋值会语义漂移，诚实标记需重连，由下一轮建连重新构建。
+                if isinstance(old_v, (int, str)) and isinstance(new_v, type(old_v)):
+                    if old_v != new_v:
+                        tts_inst.voice = new_v
+                        updated.append(f"voice {old_v}→{new_v}")
+                elif old_v != new_v:
+                    voice_needs_reconnect = True
+            for key in ("speed", "volume"):
+                if key in new_tts_cfg and hasattr(tts_inst, key):
+                    old_x = getattr(tts_inst, key)
+                    new_x = new_tts_cfg[key]
+                    if old_x != new_x:
+                        setattr(tts_inst, key, new_x)
+                        updated.append(f"{key} {old_x}→{new_x}")
+            # 兜底 TTS 同步：与主用同 provider 时一并更新 voice，避免主兜底音色打架。
+            fb = getattr(tts_inst, "_fallback_tts", None)
+            if fb is not None and "voice" in new_tts_cfg and hasattr(fb, "voice"):
+                try:
+                    fb.voice = new_tts_cfg["voice"]
+                except Exception:
+                    pass
+            # 预建连接绑定 speed；speed 变更时清槽强制下次同步建连，防止误用旧连接。
+            if any(u.startswith("speed ") for u in updated):
+                if hasattr(tts_inst, "_prebuilt"):
+                    tts_inst._prebuilt = None
+
+        # 同步 prompt（人格/语气/方言）：覆盖层已把新 prompt 写进 new_cfg。
+        new_prompt = new_cfg.get("prompt")
+        if new_prompt and new_prompt != self.config.get("prompt"):
+            try:
+                if getattr(self, "dialogue", None) is not None:
+                    self.change_system_prompt(new_prompt)
+                    updated.append("prompt")
+            except Exception:
+                pass
+
+        # 用新配置整体替换 self.config（唤醒词等下次连接/轮询生效；不触碰运行中的组件引用）。
+        self.config = new_cfg
+        # 兜底未挂载（组件尚未构建）时，下一轮 _ensure_components_ready 会用 self.config 构建，
+        # 天然读到新音色 → 也算热切成功。
+        result["applied"] = True
+        result["hot_reload"] = bool(updated) and not voice_needs_reconnect
+        result["reconnect_required"] = voice_needs_reconnect
+        if voice_needs_reconnect:
+            result["reason"] = (
+                "部分配置已更新，但音色类型变更需重连生效"
+                + (f"({', '.join(updated)})" if updated else "")
+            )
+        else:
+            result["reason"] = ("已热切: " + ", ".join(updated)) if updated else "配置已更新(音色无变化)"
+        self.logger.bind(tag=TAG).info(f"[cfg-reload] {result['reason']}")
+        return result
+
     def _filter_tools_by_context(self, functions, context_text):
         """按需裁剪低频查询类工具 schema。
 
@@ -1641,6 +1752,25 @@ class ConnectionHandler:
         else:
             current_sentence_id = self.sentence_id
 
+        def _llm_timing_text(now):
+            """只读诊断：把 LLM 首 token 拆成本地构建与 API 两段，不改任何行为。"""
+            d = getattr(self, "_llm_timing", None) or {}
+            mark = d.get("mark")
+            ready = d.get("ready")
+            if mark is None or ready is None:
+                return ""
+            try:
+                return (
+                    f" | build={ready - mark:.3f}s"
+                    f"(mem={d['mem'] - mark:.3f},persona={d['persona'] - d['mem']:.3f},"
+                    f"family={d['family'] - d['persona']:.3f},"
+                    f"brand={d['brand'] - d['family']:.3f},"
+                    f"render={ready - d['brand']:.3f})"
+                    f" api={now - ready:.3f}s"
+                )
+            except Exception:
+                return ""
+
         # 设置最大递归深度，避免无限循环
         MAX_DEPTH = 5
         force_final_answer = False
@@ -1683,6 +1813,7 @@ class ConnectionHandler:
         response_message = []
 
         try:
+            _timing = {"mark": getattr(self, "_first_audio_mark", time.monotonic())}
             memory_str = None
             # 仅当 query 非空（代表用户询问）时查询记忆
             if self.memory is not None and query:
@@ -1694,6 +1825,7 @@ class ConnectionHandler:
                     memory_str = future.result(timeout=3)
                 except Exception:
                     memory_str = None
+            _timing["mem"] = time.monotonic()
 
             # 设备人格注入——与记忆同通道进动态 system（<persona> 块），异常降级为不注入
             try:
@@ -1706,6 +1838,7 @@ class ConnectionHandler:
                         )
             except Exception:
                 pass
+            _timing["persona"] = time.monotonic()
 
             # 家庭知识库注入——与记忆/人格同通道进动态 system（<family_knowledge> 块）
             try:
@@ -1718,6 +1851,7 @@ class ConnectionHandler:
                         )
             except Exception:
                 pass
+            _timing["family"] = time.monotonic()
 
             # 复果品牌核心知识注入——core 条目每轮保底常驻（<brand_knowledge> 块）
             try:
@@ -1730,15 +1864,19 @@ class ConnectionHandler:
                         )
             except Exception:
                 pass
+            _timing["brand"] = time.monotonic()
 
             window_conf = (self.config.get("MemoryRAG", {}) or {}).get("context_window", None)
+            llm_messages = self.dialogue.get_llm_dialogue_with_memory(
+                memory_str, self._voiceprint_prompt_config(), window_conf
+            )
+            _timing["ready"] = time.monotonic()
+            self._llm_timing = _timing
 
             if self.intent_type == "function_call" and functions is not None:
                 llm_responses = self.llm.response_with_functions(
                     self.session_id,
-                    self.dialogue.get_llm_dialogue_with_memory(
-                        memory_str, self._voiceprint_prompt_config(), window_conf
-                    ),
+                    llm_messages,
                     functions=functions,
                     device_id=self.device_id,
                     device_session_id=self.session_id,
@@ -1746,9 +1884,7 @@ class ConnectionHandler:
             else:
                 llm_responses = self.llm.response(
                     self.session_id,
-                    self.dialogue.get_llm_dialogue_with_memory(
-                        memory_str, self._voiceprint_prompt_config(), window_conf
-                    ),
+                    llm_messages,
                     device_id=self.device_id,
                     device_session_id=self.session_id,
                 )
@@ -1778,7 +1914,10 @@ class ConnectionHandler:
                             _ftm = getattr(self, "_first_audio_mark", None)
                             if _ftm is not None:
                                 self._llm_first_token_recorded = True
-                                self.logger.bind(tag=TAG).info(f"LLM首token延迟: {time.monotonic() - _ftm:.3f}s")
+                                _now = time.monotonic()
+                                self.logger.bind(tag=TAG).info(
+                                    f"LLM首token延迟: {_now - _ftm:.3f}s{_llm_timing_text(_now)}"
+                                )
 
                     if not tool_call_flag and content_arguments.startswith("<tool_call>"):
                         tool_call_flag = True
@@ -1825,7 +1964,10 @@ class ConnectionHandler:
                         _ftm = getattr(self, "_first_audio_mark", None)
                         if _ftm is not None:
                             self._llm_first_token_recorded = True
-                            self.logger.bind(tag=TAG).info(f"LLM首token延迟: {time.monotonic() - _ftm:.3f}s")
+                            _now = time.monotonic()
+                            self.logger.bind(tag=TAG).info(
+                                f"LLM首token延迟: {_now - _ftm:.3f}s{_llm_timing_text(_now)}"
+                            )
                     if not tool_call_flag:
                         response_message.append(content)
                         self.tts.tts_text_queue.put(
@@ -2450,8 +2592,19 @@ class ConnectionHandler:
 
     async def _check_timeout(self):
         """检查连接超时"""
+        # 跨机分片：每 10s 续期设备归属 TTL（Redis 后端 Lua 原子续期 + 内部节流；
+        # 单进程/file 后端 no-op）。放在这里而非每条消息，避免音频帧把 Redis 打满。
+        try:
+            from fuguoai_core.utils import device_bus
+        except Exception:
+            device_bus = None
         try:
             while not self.stop_event.is_set():
+                if self.device_id and device_bus is not None:
+                    try:
+                        device_bus.touch_device(self.device_id)
+                    except Exception:
+                        pass
                 # 握手超时——已收到过消息但迟迟未完成合法 hello，判定为畸形客户端并关闭。
                 if (
                     self._mg_enable

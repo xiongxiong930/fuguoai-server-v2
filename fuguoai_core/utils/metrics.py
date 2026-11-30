@@ -218,3 +218,6 @@ def declare_core_metrics():
     METRICS.declare_counter("fuguoai_eval_low_quality_total", "对话自评估总体分低于阈值的计数(质量退化信号)")
     METRICS.declare_counter("fuguoai_eval_safety_alerts_total", "对话自评估安全维度低于阈值的计数(安全红线)")
     METRICS.declare_counter("fuguoai_eval_errors_total", "对话自评估异常计数")
+    # 阶段1连接层极薄：网关层 accept 队列深度（启动即暴露，serve 时 set 实际值）
+    METRICS.declare_gauge("fuguoai_ws_accept_backlog", "WS accept 队列深度（连接层极薄配置）")
+    METRICS.declare_gauge("fuguoai_ws_connections_active", "设备当前活跃WS连接数")

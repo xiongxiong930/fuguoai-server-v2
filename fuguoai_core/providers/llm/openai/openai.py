@@ -38,6 +38,31 @@ from urllib.parse import urlparse
 TAG = __name__
 logger = setup_logging()
 
+
+def _log_llm_cache_usage(usage):
+    """只读诊断：记录 DeepSeek/OpenAI 兼容 API 的前缀缓存命中情况。
+
+    DeepSeek 自动对重复前缀计费减免，命中率反映在
+    usage.prompt_tokens_details.cached_tokens（OpenAI 兼容字段）。
+    此前只记 prompt_tokens/completion_tokens，无法判断"前缀缓存是否命中"，
+    导致延迟优化只能靠推算。此函数不改变任何请求行为，只补日志 + metrics。
+    """
+    try:
+        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+        details = getattr(usage, "prompt_tokens_details", None)
+        cached = int(getattr(details, "cached_tokens", 0) or 0) if details else 0
+        if prompt_tokens > 0:
+            hit_rate = cached / prompt_tokens
+            METRICS.observe("fuguoai_llm_cache_hit_ratio", hit_rate,
+                            help_text="LLM 前缀缓存命中率(cached_tokens/prompt_tokens)")
+            if cached:
+                METRICS.inc("fuguoai_llm_cache_hit_rounds_total", 1.0,
+                            help_text="LLM 命中前缀缓存的轮数")
+            return cached
+    except Exception:
+        pass
+    return 0
+
 # 仅对可恢复的瞬时错误退避重试；401/402/403 等确定性认证/配额错误立即失败走降级，
 # 避免同名 key 重试白付时间。token 配额类错误（如 402）即由此类拦截。
 _RETRYABLE_LLM_ERRORS = tuple(
@@ -241,10 +266,12 @@ class LLMProvider(LLMProviderBase):
                 # 优先判定 usage（DeepSeek 会在某个 content 块内携带 usage，不能放到 elif，否则被 choices 分支吞掉）
                 usage = getattr(chunk, "usage", None)
                 if usage is not None:
+                    _cached = _log_llm_cache_usage(usage)
                     logger.bind(tag=TAG).info(
                         f"Token 消耗：输入 {getattr(usage, 'prompt_tokens', '未知')}，"
                         f"输出 {getattr(usage, 'completion_tokens', '未知')}，"
-                        f"共计 {getattr(usage, 'total_tokens', '未知')}"
+                        f"共计 {getattr(usage, 'total_tokens', '未知')}，"
+                        f"缓存命中 {_cached}"
                     )
                     # 直写用量库：在已标记的设备/会话上下文下，把本轮 token 落到 device_usage
                     # （contextvar 按异步任务隔离；非连接场景如 tourism_kb/family_rag 为 None 则跳过）
@@ -327,10 +354,12 @@ class LLMProvider(LLMProviderBase):
                 # 该块同时含非空的 choices，若放到 elif 会被 choices 分支吞掉，日志永不触发）
                 usage = getattr(chunk, "usage", None)
                 if usage is not None:
+                    _cached = _log_llm_cache_usage(usage)
                     logger.bind(tag=TAG).info(
                         f"Token 消耗：输入 {getattr(usage, 'prompt_tokens', '未知')}，"
                         f"输出 {getattr(usage, 'completion_tokens', '未知')}，"
-                        f"共计 {getattr(usage, 'total_tokens', '未知')}"
+                        f"共计 {getattr(usage, 'total_tokens', '未知')}，"
+                        f"缓存命中 {_cached}"
                     )
                     # 直写用量库：在已标记的设备/会话上下文下，把本轮 token 落到 device_usage
                     # （contextvar 按异步任务隔离；非连接场景如 tourism_kb/family_rag 为 None 则跳过）

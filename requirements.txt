@@ -27,4 +27,5 @@ PyJWT==2.15.1  # CVE: 2.13.0 含 1 CRITICAL+5 HIGH+7 MODERATE(共13项，2026-10
 psutil==7.1.3
 portalocker==3.2.0
 Jinja2==3.1.6
+redis==8.2.0  # 阶段3跨机 device_bus Redis 后端（fakeredis 验证）
 av==17.1.0

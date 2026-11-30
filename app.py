@@ -247,8 +247,8 @@ async def main():
 
     # 多进程分片：启动 IPC 轮询（收跨进程下行消息 → 本进程 registry 发送）
     try:
-        from fuguoai_core.utils import proc_ipc
-        if proc_ipc.enabled():
+        from fuguoai_core.utils import device_bus
+        if device_bus.enabled():
             from fuguoai_core.utils.connection_registry import get_connection_registry
             _reg = get_connection_registry()
             _main_loop = asyncio.get_running_loop()  # 主 loop，供 IPC 线程回投
@@ -263,10 +263,11 @@ async def main():
                 except Exception:
                     pass
 
-            proc_ipc.start_poller(_on_ipc_message)
-            print("proc ipc: enabled wid=%s" % proc_ipc.snapshot().get("wid"), flush=True)
+            device_bus.start_poller(_on_ipc_message)
+            print("device bus: enabled backend=%s wid=%s" %
+                  (device_bus.backend(), device_bus.snapshot().get("wid")), flush=True)
     except Exception as e:
-        print("proc ipc init skipped: %s" % e, flush=True)
+        print("device bus init skipped: %s" % e, flush=True)
 
     # 启动 WebSocket 与 Simple HTTP(OTA) 双服务
     ws_server = WebSocketServer(settings)

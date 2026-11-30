@@ -97,8 +97,24 @@ def initialize_tts(config):
     return instance
 
 
+def _numeric_voice(value):
+    """Tencent VoiceType 必须是数字；Edge 风格字符串无法直译，返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
 def _mount_backup_tts(primary, config, primary_name):
-    """为主 TTS 挂载抖动兜底后端（默认 TencentTTS）。失败静默，不影响主用。"""
+    """为主 TTS 挂载抖动兜底后端（默认 TencentTTS）。失败静默，不影响主用。
+
+    兜底音色不再固定取全局默认：设备选了数字 VoiceType（如 1001/1005）时，
+    兜底实例继承同一音色；设备选的是 Edge 字符串音色（无法直译腾讯 VoiceType），
+    或主用本身就是 router/meta provider 时，才回落全局默认。绝不修改全局配置段。
+    """
     backup = config.get("tts_fallback_module") or "TencentTTS"
     if primary_name == backup:
         return
@@ -107,14 +123,22 @@ def _mount_backup_tts(primary, config, primary_name):
         logger.bind(tag=TAG).info(f"未配置兜底TTS({backup})，跳过挂载")
         return
     try:
-        spec = pool[backup]
+        primary_cfg = pool.get(primary_name) or {}
+        inherited = _numeric_voice(primary_cfg.get("voice"))
+        spec = dict(pool[backup])
+        source = "全局默认"
+        if inherited is not None:
+            spec["voice"] = inherited
+            source = f"设备音色({inherited})"
         backup_inst = tts.create_instance(
             spec.get("type", backup),
             spec,
             _delete_audio_flag(config),
         )
         primary._fallback_tts = backup_inst
-        logger.bind(tag=TAG).info(f"已挂载 TTS 兜底后端: {backup}")
+        logger.bind(tag=TAG).info(
+            f"已挂载 TTS 兜底后端: {backup} voice={spec.get('voice')} 来源={source}"
+        )
     except Exception as exc:
         logger.bind(tag=TAG).warning(f"TTS 兜底后端挂载失败(已忽略): {exc}")
 

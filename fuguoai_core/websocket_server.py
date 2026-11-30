@@ -24,8 +24,31 @@ from fuguoai_config.config_loader import get_config_from_api_async
 from fuguoai_core.auth import AuthManager, AuthenticationError
 from fuguoai_core.utils.modules_initialize import initialize_modules
 from fuguoai_core.utils.util import check_vad_update, check_asr_update, normalize_device_id
+from fuguoai_core.utils.metrics import METRICS
 
 TAG = __name__
+
+_DEFAULT_WS_BACKLOG = 2048
+
+
+def resolve_ws_backlog(server_config: dict) -> int:
+    """解析 WS accept 队列深度（阶段1连接层极薄）。
+
+    websockets 默认 backlog=100，瞬时批量建连超过 accept 队列即被内核 reset
+    （阶段0实测 3000 并发失败 428，错峰后 0 失败）。默认 2048，可经
+    ``server.backlog`` 覆盖；非法值回退默认。只影响握手排队，不改线协议字节。
+    """
+    raw = (server_config or {}).get("backlog", _DEFAULT_WS_BACKLOG)
+    # 只接受 int 或纯数字字符串；bool/float/None/垃圾串一律回退默认值。
+    if isinstance(raw, bool):
+        return _DEFAULT_WS_BACKLOG
+    if isinstance(raw, int):
+        backlog = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        backlog = int(raw.strip())
+    else:
+        return _DEFAULT_WS_BACKLOG
+    return backlog if backlog >= 1 else _DEFAULT_WS_BACKLOG
 
 # ---- 协议契约常量（固件侧对齐此实现，勿擅自改字符串）----
 _READY_BANNER = "Server is running\n"
@@ -151,6 +174,19 @@ class WebSocketServer:
         _serve_kwargs = {}
         if os.environ.get("FUGUOAI_WORKER_ID"):
             _serve_kwargs["reuse_port"] = True
+        # 阶段1（连接层极薄）：显式设大 accept 队列（见 resolve_ws_backlog）。
+        # 只影响握手排队，不改任何线协议字节，固件侧零感知。
+        _backlog = resolve_ws_backlog(server_config)
+        _serve_kwargs["backlog"] = _backlog
+        # 网关层可观测：暴露当前 accept 队列深度，便于确认配置生效（连接数指标
+        # fuguoai_ws_connections_active 已在 connection.py 上报，此处不重复）。
+        try:
+            METRICS.set_gauge(
+                "fuguoai_ws_accept_backlog", _backlog,
+                help_text="WS accept 队列深度（连接层极薄配置）",
+            )
+        except Exception:
+            pass  # 指标失败不影响服务
         async with websockets.serve(
             self._handle_connection, host, port, process_request=self._http_response,
             **_serve_kwargs
