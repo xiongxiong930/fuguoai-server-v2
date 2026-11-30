@@ -64,8 +64,17 @@ class FalpMessage:
 
     @classmethod
     def welcome(cls, sid: str, server_name: str = "fuguoai-server",
-                server_version: str = "1.2.0",
+                server_version: Optional[str] = None,
                 caps: Optional[Dict[str, Any]] = None) -> "FalpMessage":
+        # 版本从单一事实源 fuguoai_config.logger.SERVER_VERSION 读取，避免每次发版
+        # 都要记得同步这里的硬编码（曾遗漏导致设备看到的版本落后日志头一个版本）。
+        # 函数内延迟导入：保持本模块顶层「纯 stdlib 零依赖」；不可用时回落 0.0.0
+        # 绝不抛异常影响握手（FALP 尚未接生产主链路，防御性降级）。
+        if server_version is None:
+            try:
+                from fuguoai_config.logger import SERVER_VERSION as server_version
+            except Exception:
+                server_version = "0.0.0"
         return cls("fg.welcome", sid=sid, data={
             "server": {"name": server_name, "version": server_version},
             "caps": caps or {"bargein": "auto", "listen_mode": "auto", "nfc": True}})
