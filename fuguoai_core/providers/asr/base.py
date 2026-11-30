@@ -37,6 +37,11 @@ from fuguoai_core.handle.sendAudioHandle import send_stt_message, SentenceType
 from fuguoai_core.utils.circuit_breaker import get_breaker
 from fuguoai_core.utils.asyncio_util import run_coroutine_threadsafe_with_timeout
 
+try:
+    from fuguoai_core.utils.metrics import METRICS
+except Exception:  # 指标模块不可用不影响收音主链路
+    METRICS = None
+
 if TYPE_CHECKING:
     from fuguoai_core.connection import ConnectionHandler
 
@@ -90,6 +95,16 @@ class ASRProviderBase(ABC):
                 logger.bind(tag=TAG).warning(
                     "音频处理提交到事件循环超时(loop可能卡顿)，跳过本帧防雪崩"
                 )
+                # 卡顿聚合埋点：与 tts/base.py 的 fuguoai_loop_stall_audio_send_total
+                # 对照，可区分"上行 ASR 提交卡"还是"下行音频下发卡"。
+                if METRICS is not None:
+                    try:
+                        METRICS.inc(
+                            "fuguoai_loop_stall_asr_submit_total",
+                            help_text="ASR 音频帧提交事件循环超时次数（loop 卡顿信号）",
+                        )
+                    except Exception:
+                        pass
                 continue
             except Exception as exc:
                 logger.bind(tag=TAG).error(

@@ -21,6 +21,11 @@ server:
   # WS accept 队列深度（阶段1连接层极薄）：瞬时批量建连超过此值会被内核 reset。
   # 默认 2048；超大规模接入可按需调大。只影响握手排队，不改线协议。
   backlog: 2048
+  # WS keepalive 死链判定（卡顿加固，默认不填=websockets 库默认 ping_interval=20s / ping_timeout=20s）。
+  # 2 核机 load 高时 loop 偶发卡顿 >20s 会被误判死链发 1011（音频下发失败）。确认是算力卡顿
+  # 而非真断网时，可把 ping_timeout 调大（如 60）；真断链由 connection 探活兜底。不改线协议字节。
+  # ws_ping_interval: 20
+  # ws_ping_timeout: 60
   # http服务的端口，用于简单OTA接口(单服务部署)，以及视觉分析接口
   http_port: 8003
   # 这个websocket配置是指ota接口向设备发送的websocket地址

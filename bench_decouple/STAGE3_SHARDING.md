@@ -90,8 +90,9 @@ registry 三处调用与 app.py 消费端已全部走 `device_bus`，切换后�
 2. ✅ `connection_registry.py` 三处 + `app.py` 一处 `from proc_ipc` 改为 `from device_bus`（auto 模式零行为变化，真服务协议回归 5/5）。
 3. ✅ Redis 依赖/配置：`deploy/cross-machine.example.env`（env 示例）；`requirements.txt` 已加 `redis==8.2.0`，生产仍需注入真 `FUGUOAI_REDIS_URL`。
 4. ⬜ 跨机部署：≥2 台机器 + 共享 Redis；`FUGUOAI_WORKER_ID` 全局唯一（用 `host-pid` 组合，避免两机 worker-0 冲突）。
-5. ⬜ 跨机验收：设备 A 在机 1、设备 B 在机 2，A→B 下行消息可达、对讲可建链、熔断状态独立。
-6. ⬜ canary 灰度 → 用户确认 → 才动 159。
+5. ✅ 验收脚本就绪：`tools/cross_machine_acceptance.py`（6 原语 + 跨 worker 路由 + 消费组 ACK + TTL 续期 + 快照，`--fakeredis` 本地自检 15/15 PASS；真机设 `FUGUOAI_REDIS_URL` 直接跑）。附两机操作清单 `bench_decouple/跨机验收操作清单.md`。
+6. ⬜ 跨机验收执行：设备 A 在机 1、设备 B 在机 2，A→B 下行消息可达、对讲可建链、熔断状态独立（脚本+清单已备，待用户提供 ≥2 机 + 共享 Redis 环境）。
+7. ⬜ canary 灰度 → 用户确认 → 才动 159。
 
 ---
 

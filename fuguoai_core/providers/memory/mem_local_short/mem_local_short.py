@@ -139,16 +139,19 @@ def _repair_json_string(s: str) -> str:
 
     仅做格式层面的无损/低损修正（尾随逗号、单引号、BOM、行注释），
     不改变语义。返回修复后的字符串；无法处理时返回原串（交由调用方判错）。
+    行注释删除走字符串感知实现，不再误伤 "http://x" 这类串内 URL。
     """
-    t = s.lstrip("\ufeff")
-    # 去除 // 行注释（LLM 偶尔夹带）
-    t = re.sub(r"//[^\n\r]*", "", t)
-    # 尾随逗号：,] 或 } 之前多余逗号
-    t = re.sub(r",\s*([\]}])", r"\1", t)
-    # 单引号 -> 双引号（键与值），启发式替换
-    t = re.sub(r"(?<=[\{\[,:\s])\s*'([^']*?)'\s*:", r'"\1":', t)
-    t = re.sub(r":\s*'([^']*?)'\s*([,\}\]])", r':"\1"\2', t)
-    return t.strip()
+    try:
+        from .json_salvage import repair_json_string as _repair
+        return _repair(s)
+    except Exception:
+        # 兜底：模块缺失时回退旧路径（保持行为不倒退，仅 URL 场景仍有问题）
+        t = s.lstrip("\ufeff")
+        t = re.sub(r"//[^\n\r]*", "", t)
+        t = re.sub(r",\s*([\]}])", r"\1", t)
+        t = re.sub(r"(?<=[\{\[,:\s])\s*'([^']*?)'\s*:", r'"\1":', t)
+        t = re.sub(r":\s*'([^']*?)'\s*([,\}\]])", r':"\1"\2', t)
+        return t.strip()
 
 
 def extract_json_data(json_code):
@@ -205,6 +208,16 @@ def extract_json_data(json_code):
             out = _try(sub)
             if out:
                 return out
+    # 4) 截断兜底：LLM 被 max_tokens 截断时尾部缺 } 或最后一项不完整，
+    #    「第一个{到最后一个}」抠不到完整对象。salvage 补齐闭合括号并由
+    #    json.loads 裁判，能救回大部分截断输出（低损，绝不自造语义）。
+    try:
+        from .json_salvage import salvage_truncated
+        salvaged = salvage_truncated(s)
+        if salvaged:
+            return salvaged
+    except Exception:
+        pass
     logger.bind(tag=TAG).warning(f"extract_json_data 无法解析记忆JSON: {s[:120]!r}")
     return ""
 
@@ -527,8 +540,10 @@ class MemoryProvider(MemoryProviderBase):
                     json_str = js
                     break
                 last_reason = "未返回有效JSON"
+                # 诚实措辞：防卡顿设计下只调用一次(range(1))，不重试，
+                # 失败即保留上一轮记忆。旧文案"将重试"误导排障。
                 logger.bind(tag=TAG).warning(
-                    f"记忆总结未返回有效JSON(第{_attempt + 1}次)，将重试"
+                    f"记忆总结未返回有效JSON，本轮不更新并保留上一轮记忆"
                 )
             if not json_str:
                 logger.bind(tag=TAG).warning(

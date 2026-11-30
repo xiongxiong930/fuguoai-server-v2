@@ -178,6 +178,17 @@ class WebSocketServer:
         # 只影响握手排队，不改任何线协议字节，固件侧零感知。
         _backlog = resolve_ws_backlog(server_config)
         _serve_kwargs["backlog"] = _backlog
+        # WS keepalive 死链判定旋钮（卡顿加固，默认不传=websockets 库默认 20/20，
+        # 零行为变化）。生产实证：2 核机 load 高时 loop 偶发卡顿 >20s，websockets
+        # 默认 ping_timeout=20s 会误判死链 → 服务端发 1011 → 音频下发失败 +
+        # ASR 提交超时（159 日志 f85b1b50d960）。现场如确认是算力卡顿而非真断网，
+        # 可把 ping_timeout 调大（如 60）避免误杀；真断链由 connection 探活兜底。
+        for _cfg_key, _serve_key in (
+            ("ws_ping_interval", "ping_interval"),
+            ("ws_ping_timeout", "ping_timeout"),
+        ):
+            if _cfg_key in server_config:
+                _serve_kwargs[_serve_key] = server_config[_cfg_key]
         # 网关层可观测：暴露当前 accept 队列深度，便于确认配置生效（连接数指标
         # fuguoai_ws_connections_active 已在 connection.py 上报，此处不重复）。
         try:

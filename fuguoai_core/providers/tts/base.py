@@ -865,6 +865,16 @@ class TTSProviderBase(ABC):
                         f"音频下发等待超时({send_timeout:.1f}s，loop 可能真卡顿)；"
                         f"协程仍在事件循环继续执行，本线程不再等待"
                     )
+                    # 卡顿聚合埋点：原来只有 WARNING 日志，无 counter，排障要靠 grep。
+                    # 这里把"loop 卡顿导致下发等待超时"的频率暴露到 metrics，
+                    # 便于 :8002/metrics 直接看趋势、判断是否需要调 keepalive 旋钮。
+                    try:
+                        METRICS.inc(
+                            "fuguoai_loop_stall_audio_send_total",
+                            help_text="TTS 音频下发等待事件循环超时次数（loop 卡顿信号）",
+                        )
+                    except Exception:
+                        pass
                     continue
 
                 if self.conn.max_output_size > 0 and text:
