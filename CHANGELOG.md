@@ -7,8 +7,13 @@
 
 ## Unreleased
 
-> `v1.2.0`（2026-10-18）之后、随干净历史仓收口的一批改动。均为审计/文档/测试
-> 域，无运行时行为变更（get_time 重写为行为逐字节等价），故不进位版本。
+> 待下一版本收录。
+
+## v1.3.0 — 高并发解耦分片 + 音色自然化 + 配置热切 + 自进化能力（2026-11-30）
+
+> 进位 `1.2.0` → `1.3.0`（MINOR：新增大量运行时能力）。归并 v1.2.0 之后累积的
+> 17 个 commit，均为实测验证后经用户授权进版本。以下为此前 Unreleased 段
+> （随干净历史仓收口，审计/文档/测试域，无运行时行为变更）：
 
 ### 脱 MIT 证据链收口（2026-10-29 ~ 11-01）
 - 122 个上游同名文件全量判据映射（C/R/F/N/X），零未定性残留；结果见
@@ -31,6 +36,32 @@
 - 移除 `aioconsole`（GPL-3.0-or-later）：`app.py._drain_stdin` 改用标准库等价实现
   （executor 包 `sys.stdin.readline`，EOF 长眠等待），GPL 组件不再进入生产镜像；
   行为等价（消费 stdin 回车防堆积），60 行为门复跑全绿。
+
+### 高并发解耦与分片（阶段 0/1/3）
+- 阶段 0：真链路连接容量基线；阶段 1：`websockets.serve` backlog=2048 + 网关 gauge +
+  固件协议逐字节回归；阶段 2（P1 池化）经回源证伪后跳过。
+- 阶段 3：`device_bus` 抽象（file/redis/noop）+ 跨进程消息总线 + Redis Streams 跨机后端
+  （归属 SET+EX、Lua 原子 unpublish、消费组 XREADGROUP+XACK、XAUTOCLAIM 兜底）+ 归属 TTL 续期。
+- 并发加固：uvloop、工厂并发 import 锁、日志锁降噪、P0 懒初始化（hello 不建组件，首次真实活动才建）。
+
+### 音色自然化与配置热切
+- 默认音色从 1005（精品/标准音色，机械感强）改为 `402001` 云小团（超自然大模型 2.0，
+  温柔甜美女声，官方支持 24k）；采样率白名单扩至 4xxxxx-6xxxxx，超自然 2.0 原生 24k。
+- 兜底 TTS 继承设备数字 VoiceType，Edge 字符串音色回落全局默认，不再固定跳音色。
+- 配置热切：小程序改音色/语速/音量后 API 触发在线连接 `request_config_reload()`，
+  同 provider 原地更新实例属性（不重建、不打断播放），下一轮生效，免断线重连；
+  provider 切换诚实返回需重连。设备配置 API 返回 `applied/saved/hot_reload/reconnect_required` 诚实语义。
+
+### 自进化能力
+- 可核查记忆层（provenance/confidence/source_query）+ 擦除审计（append-only JSONL）。
+- 三方向：可信执行环（approve→execute→verify→rollback）、元进化、记忆重构与遗忘。
+- 自进化 2.0 四方向：安全护栏、事后效果回验、回归门禁、能力侵蚀监控 + 受保护记忆。
+- 隐式反馈 + 隐式 veto、家庭矛盾检测/自动消解 + HTTP 管理 API、全局经验聚合。
+
+### 稳定性与运维
+- 声纹额度耗尽 TTL 熔断（默认 3600s，避免每轮刷失败 API）。
+- AppleDouble（`._*`）路由自动发现过滤，消除双点模块名导入噪声。
+- 新增 17+ 单测/集成测试与阶段性报告文档（bench_decouple/）。
 
 ## v1.2.0 — 日程同步 id 命名空间修订 + once 清理闭环 + admin/cards（2026-10-18）
 

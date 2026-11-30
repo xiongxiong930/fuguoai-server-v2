@@ -12,7 +12,7 @@
   - `MAJOR`：不兼容变更（WS 协议断更、DB schema 破坏性迁移、设备端契约 breaking）
   - `MINOR`：向后兼容的新功能/新模块（如新增对讲模式、设备面板）
   - `PATCH`：修复/优化/依赖安全升级，向后兼容
-- **当前稳定基线**：`1.2.0`（tag `v1.2.0`；`SERVER_VERSION` 已进位 `1.2.0`）。
+- **当前稳定基线**：`1.3.0`（tag `v1.3.0`；`SERVER_VERSION` 已进位 `1.3.0`）。
 - **tag 沿革**：本仓为干净历史重建仓，`v1.0.0` / `v1.0.1` / `v1.1.0` 历史 tag 随旧仓
   （`fuguoai-server`）封存不迁；本仓现行 tag 自 `v1.2.0` 起，与 `SERVER_VERSION` 及
   `CHANGELOG.md` 一一对应。

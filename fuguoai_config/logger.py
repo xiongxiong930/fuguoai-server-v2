@@ -15,7 +15,7 @@ from fuguoai_config.config_loader import load_config
 from fuguoai_config.settings import check_config_file
 from fuguoai_core.utils.cache.manager import cache_manager, CacheType
 
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 _logger_initialized = False
 
 
