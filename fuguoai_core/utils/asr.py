@@ -6,6 +6,9 @@
 """
 
 import importlib
+import threading
+
+_CREATE_LOCK = threading.Lock()  # 并发首次 import 保护
 import os
 import sys
 
@@ -26,8 +29,11 @@ def create_instance(class_name: str, *args, **kwargs) -> ASRProviderBase:
     module_path = os.path.join("fuguoai_core", "providers", "asr", f"{class_name}.py")
     if os.path.exists(module_path):
         lib_name = f"fuguoai_core.providers.asr.{class_name}"
-        if lib_name not in sys.modules:
-            sys.modules[lib_name] = importlib.import_module(lib_name)
-        return sys.modules[lib_name].ASRProvider(*args, **kwargs)
+        with _CREATE_LOCK:
+            module = importlib.import_module(lib_name)
+            cls = getattr(module, "ASRProvider", None)
+            if cls is None:
+                raise RuntimeError(f"ASR provider 未完整初始化: {lib_name}")
+            return cls(*args, **kwargs)
 
     raise ValueError(f"不支持的ASR类型: {class_name}，请检查该配置的type是否设置正确")

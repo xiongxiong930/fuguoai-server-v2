@@ -102,6 +102,12 @@ class ConnectionRegistry:
             "client_ip": client_ip,
             "ts": int(now),
         })
+        # 多进程分片：发布设备归属，供跨进程下行定位
+        try:
+            from fuguoai_core.utils import proc_ipc
+            proc_ipc.publish_device(device_id)
+        except Exception:
+            pass
 
     def mark_offline(self, device_id: str, session_id: str, conn_uid: str = None):
         if not device_id:
@@ -122,6 +128,12 @@ class ConnectionRegistry:
                 "device_id": device_id,
                 "ts": int(time.time()),
             })
+            # 多进程分片：撤销设备归属
+            try:
+                from fuguoai_core.utils import proc_ipc
+                proc_ipc.unpublish_device(device_id)
+            except Exception:
+                pass
 
     def touch(self, device_id: str, session_id: str = None, conn_uid: str = None):
         """更新 last_active（设备有活动时调用，例如收到文本）。"""
@@ -238,6 +250,13 @@ class ConnectionRegistry:
         with self._lock:
             send_rec = self._send.get(device_id)
             if not send_rec:
+                # 多进程分片：本进程无该设备 → 路由到归属 worker 的 inbox
+                try:
+                    from fuguoai_core.utils import proc_ipc
+                    if proc_ipc.route_message(device_id, message):
+                        return True
+                except Exception:
+                    pass
                 return False
             online_rec = self._online.get(device_id)
             if not _same_conn(online_rec, send_rec):

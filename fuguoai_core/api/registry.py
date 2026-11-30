@@ -68,7 +68,9 @@ def _discover(pkg_name, base_dir=None):
     for filename in sorted(os.listdir(scan_dir)):
         if not filename.endswith("_routes.py"):
             continue
-        if filename.startswith("__"):
+        if filename.startswith("__") or filename.startswith("."):
+            # 过滤 macOS AppleDouble 元数据文件（._xxx_routes.py），
+            # 否则会拼出 fuguoai_core.api.._xxx 双点模块名并刷错误日志。
             continue
         mod = "{}.{}".format(pkg_name, filename[:-3])
         try:

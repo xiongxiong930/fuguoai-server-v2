@@ -151,6 +151,13 @@ def forget(config: Optional[Dict[str, Any]], device_id: str,
                 continue
             if f.get("conflict") or f.get("pending_correction") or f.get("active") is False:
                 continue
+            # ── 方向D 受保护记忆：反复被确认的 inferred 禁自动驱逐 ──
+            try:
+                from fuguoai_core.utils import ability_erosion as ae
+                if ae.is_protected(f.get("id", "")):
+                    continue
+            except Exception:
+                pass
             if now - int(f.get("ts", now)) < min_age:
                 continue
             victims.append(f)

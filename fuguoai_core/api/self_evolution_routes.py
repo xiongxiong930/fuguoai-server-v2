@@ -260,6 +260,25 @@ def build_snapshot(device_id, config=None):
         counts.setdefault("meta_rules_tracked", 0)
         counts.setdefault("meta_stale_rules", 0)
         counts.setdefault("consolidation_enabled", 0)
+    # 方向A-D（进化安全护栏/事后回验/回归门禁/能力侵蚀）：只读快照，异常吞。
+    try:
+        from fuguoai_core.utils import evolution_guard as _eg, posthoc_verification as _pv
+        from fuguoai_core.utils import regression_gate as _rg, ability_erosion as _ae
+        gs, ps = _eg.snapshot(cfg), _pv.snapshot(cfg)
+        rs, es = _rg.snapshot(cfg), _ae.snapshot(cfg)
+        counts["guard_redlines"] = gs["red_line_params"]
+        counts["guard_audit"] = gs["audit_events"]
+        counts["posthoc_watches"] = ps["watches"]
+        counts["posthoc_rollback_suggested"] = ps["rollback_suggested"]
+        counts["gate_checks"] = rs["checks"]
+        counts["gate_blocked"] = rs["blocked"]
+        counts["protected_facts"] = es["protected_facts"]
+        counts["erosion_alerts"] = es["erosion_alerts"]
+    except Exception:
+        for _k in ("guard_redlines", "guard_audit", "posthoc_watches",
+                   "posthoc_rollback_suggested", "gate_checks", "gate_blocked",
+                   "protected_facts", "erosion_alerts"):
+            counts.setdefault(_k, 0)
     growth = conflict_count + len(pending) + len(conflicts)
     caps = [
         {"name": "家庭 RAG", "on": rag_on, "count": len(active), "verdict": _verdict(rag_on, len(active))},
@@ -291,6 +310,22 @@ def build_snapshot(device_id, config=None):
         {"name": "记忆重构与遗忘", "on": bool(_cfg_bool(cfg, "memory_consolidation", "enabled")),
          "count": counts.get("consolidation_enabled", 0),
          "verdict": "intentionally_off" if not _cfg_bool(cfg, "memory_consolidation", "enabled") else "armed_empty"},
+        {"name": "进化安全护栏", "on": bool(_cfg_bool(cfg, "evolution_guard", "enabled")),
+         "count": counts.get("guard_redlines", 0),
+         "verdict": "intentionally_off" if not _cfg_bool(cfg, "evolution_guard", "enabled")
+         else _verdict(True, counts.get("guard_audit", 0))},
+        {"name": "事后效果回验", "on": bool(_cfg_bool(cfg, "posthoc_verification", "enabled")),
+         "count": counts.get("posthoc_watches", 0),
+         "verdict": "intentionally_off" if not _cfg_bool(cfg, "posthoc_verification", "enabled")
+         else _verdict(True, counts.get("posthoc_watches", 0))},
+        {"name": "回归门禁", "on": bool(_cfg_bool(cfg, "regression_gate", "enabled")),
+         "count": counts.get("gate_checks", 0),
+         "verdict": "intentionally_off" if not _cfg_bool(cfg, "regression_gate", "enabled")
+         else _verdict(True, counts.get("gate_checks", 0))},
+        {"name": "能力侵蚀监控", "on": bool(_cfg_bool(cfg, "ability_erosion", "enabled")),
+         "count": counts.get("protected_facts", 0),
+         "verdict": "intentionally_off" if not _cfg_bool(cfg, "ability_erosion", "enabled")
+         else _verdict(True, counts.get("erosion_alerts", 0))},
     ]
     return {
         "device_id": device_id,

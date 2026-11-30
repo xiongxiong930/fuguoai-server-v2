@@ -12,6 +12,7 @@ M7 设备级鉴权、连接风暴熔断、B-5 phone 角色、在线状态离线�
 
 import asyncio
 import logging
+import os
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -145,8 +146,14 @@ class WebSocketServer:
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"在线状态初始化失败(已忽略): {e}")
 
+        # 多进程分片：worker 模式下用 SO_REUSEPORT 让内核把新连接分散到各进程。
+        # 单进程（默认）不传该参数，零行为变化。
+        _serve_kwargs = {}
+        if os.environ.get("FUGUOAI_WORKER_ID"):
+            _serve_kwargs["reuse_port"] = True
         async with websockets.serve(
-            self._handle_connection, host, port, process_request=self._http_response
+            self._handle_connection, host, port, process_request=self._http_response,
+            **_serve_kwargs
         ):
             await asyncio.Future()
 

@@ -570,10 +570,11 @@ class SimpleHttpServer:
                 # （设备配置 M12、知识库、社交竞技……），不改动上方既有路由。
                 apply_routes(app)
 
-                # 运行服务
+                # 运行服务（worker 模式下 reuse_port 分散 HTTP 连接）
                 runner = web.AppRunner(app)
                 await runner.setup()
-                site = web.TCPSite(runner, host, port)
+                _site_kwargs = {"reuse_port": True} if os.environ.get("FUGUOAI_WORKER_ID") else {}
+                site = web.TCPSite(runner, host, port, **_site_kwargs)
                 await site.start()
 
                 # 保持服务运行

@@ -7,6 +7,9 @@
 """
 
 import importlib
+import threading
+
+_CREATE_LOCK = threading.Lock()  # 并发首次 import 保护
 import os
 import sys
 
@@ -28,8 +31,11 @@ def create_instance(class_name, *args, **kwargs) -> IntentProviderBase:
     )
     if os.path.exists(module_path):
         lib_name = f"fuguoai_core.providers.intent.{class_name}.{class_name}"
-        if lib_name not in sys.modules:
-            sys.modules[lib_name] = importlib.import_module(lib_name)
-        return sys.modules[lib_name].IntentProvider(*args, **kwargs)
+        with _CREATE_LOCK:
+            module = importlib.import_module(lib_name)
+            cls = getattr(module, "IntentProvider", None)
+            if cls is None:
+                raise RuntimeError(f"Intent provider 未完整初始化: {lib_name}")
+            return cls(*args, **kwargs)
 
     raise ValueError(f"不支持的intent类型: {class_name}，请检查该配置的type是否设置正确")

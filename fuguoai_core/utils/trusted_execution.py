@@ -114,6 +114,29 @@ def execute(config: Optional[Dict[str, Any]], proposal_id: str) -> Optional[Dict
         _sb._append_audit({"action": "execute_denied", "proposal_id": str(proposal_id),
                            "reason": "out_of_boundary_at_execute"})
         return None
+    # ── 方向A 安全护栏：红线参数硬拦截（默认关，零行为变化）──────────────
+    try:
+        from fuguoai_core.utils import evolution_guard as eg
+        ok, why = eg.guard_execute(config, prop)
+        if not ok:
+            _sb._append_audit({"action": "execute_denied", "proposal_id": str(proposal_id),
+                               "reason": "evolution_guard:" + why})
+            return None
+    except Exception:
+        pass
+    # ── 方向C 回归门禁：候选参数在 golden set 上退化即拒（默认关）─────────
+    try:
+        from fuguoai_core.utils import regression_gate as rg
+        ok, why, _detail = rg.gate_check(
+            config, str(prop.get("mechanism", "")),
+            {str(prop.get("param", "")): prop.get("proposed_value")},
+            proposal_id=str(proposal_id))
+        if not ok:
+            _sb._append_audit({"action": "execute_denied", "proposal_id": str(proposal_id),
+                               "reason": "regression_gate:" + why})
+            return None
+    except Exception:
+        pass
     key = f"{prop.get('mechanism')}|{prop.get('param')}"
     doc = _load_overrides()
     doc[key] = {
@@ -129,7 +152,17 @@ def execute(config: Optional[Dict[str, Any]], proposal_id: str) -> Optional[Dict
         return None
     row = {"action": "executed", "proposal_id": str(proposal_id), "key": key,
            "value": prop.get("proposed_value"), "before_value": prop.get("before_value")}
-    return row if _sb._append_audit(row) else None
+    if not _sb._append_audit(row):
+        return None
+    # ── 方向B 事后效果回验：登记观察，等隐式反馈判定好坏（默认关）─────────
+    try:
+        from fuguoai_core.utils import posthoc_verification as pv
+        pv.post_execute(config, proposal_id, prop.get("mechanism", ""),
+                        prop.get("param", ""), prop.get("before_value"),
+                        prop.get("proposed_value"), prop.get("device_id", ""))
+    except Exception:
+        pass
+    return row
 
 
 def verify(config: Optional[Dict[str, Any]], proposal_id: str) -> Tuple[bool, str]:

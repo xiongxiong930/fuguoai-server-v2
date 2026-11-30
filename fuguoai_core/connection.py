@@ -256,6 +256,18 @@ class ConnectionHandler:
         self.memory = _memory
         self.intent = _intent
 
+        # P0 会话懒初始化（2026-11-30）：连接建立时不再立刻建全套 TTS/ASR/
+        # memory/intent/report 组件，推迟到首个真正需要组件的消息到达时再建。
+        # 目的：让「在线但不说话」的连接成本接近零（实测极薄连接层线程恒为 1，
+        # 而当前架构每连接 3~4 线程，100 路即 400 线程见顶）。
+        # 默认关闭：开关 false 时行为与旧版完全一致，零回归风险。
+        _li = (self.config.get("lazy_init") or {})
+        self._lazy_init_enabled = bool(_li.get("enabled", False))
+        # 组件构建在共享 executor 里做，用 future 保证并发消息只触发一次构建；
+        # 构建失败时 future 置回 None 允许下一条消息重试（避免一次抖动永久废连接）。
+        self._components_init_future = None
+        self._components_init_lock = asyncio.Lock()
+
         self.voiceprint_provider = None
 
         self.client_audio_buffer = bytearray()
@@ -329,7 +341,9 @@ class ConnectionHandler:
                 self.client_ip = real_ip.split(",")[0].strip()
             else:
                 self.client_ip = ws.remote_address[0]
-            self.logger.bind(tag=TAG).info(
+            # Headers 全量打印降 DEBUG：1000 台并发建连时每条 INFO 都过日志锁，
+            # 实测 200 路即因日志锁竞争饿死心跳协程触发看门狗。排障可临时开 DEBUG。
+            self.logger.bind(tag=TAG).debug(
                 f"{self.client_ip} conn - Headers: {self.headers}"
             )
 
@@ -422,7 +436,7 @@ class ConnectionHandler:
             self.welcome_msg["session_id"] = self.session_id
 
             self.sample_rate = self.welcome_msg["audio_params"]["sample_rate"]
-            self.logger.bind(tag=TAG).info(f"配置输出音频采样率为: {self.sample_rate}")
+            self.logger.bind(tag=TAG).debug(f"配置输出音频采样率为: {self.sample_rate}")
 
             # 在后台初始化配置和组件（完全不阻塞主循环）
             self._watch_task(asyncio.create_task(self._background_initialize()), "background_initialize")
@@ -606,6 +620,22 @@ class ConnectionHandler:
             await self._discard_message_with_bind_prompt()
             return
 
+        # P0 懒初始化：文本消息中只有真正需要组件的类型才触发构建。
+        # hello/iot/ping/pong/clock/auth/server/mcp/nfc/schedule 等握手与控制类
+        # 不触发，保证「在线但不说话」的连接零组件成本。
+        if self._lazy_init_enabled and isinstance(message, str):
+            try:
+                _payload = json.loads(message)
+                _mt = _payload.get("type") if isinstance(_payload, dict) else None
+                if _mt in (
+                    "listen", "start_listening", "stop_listening", "abort",
+                    "abort_speaking", "speak_request", "wake_word_in_session",
+                    "wake_word_detected", "audio_playback_ref",
+                ):
+                    await self._ensure_components_ready()
+            except Exception:
+                pass  # 解析失败交由下游 textMessageProcessor 按畸形帧处理
+
         if isinstance(message, str):
             # 用量计量 — 对话轮次
             if self.device_id and message.strip():
@@ -667,6 +697,10 @@ class ConnectionHandler:
                     self.logger.bind(tag=TAG).warning(f"[intercom] 透传失败(已忽略): {e}")
                 return
 
+            # P0 懒初始化：二进制音频帧是「真实说话」的强信号，先等组件就绪，
+            # 避免懒模式下首帧因 vad/asr 未建被下面这行静默丢弃。
+            if self._lazy_init_enabled:
+                await self._ensure_components_ready()
             if self.vad is None or self.asr is None:
                 return
 
@@ -1016,6 +1050,54 @@ class ConnectionHandler:
                 )
             )
 
+    async def _ensure_components_ready(self) -> bool:
+        """P0 懒初始化：确保 TTS/ASR/memory/intent 等组件已构建完成。
+
+        仅在 lazy_init.enabled=true 时由消息路由调用。设计要点：
+        - 幂等：并发消息同时到达时，用锁 + future 保证只有一个构建任务在跑；
+        - 可重试：构建失败（上游抖动等）时把 future 置回 None，下条消息可重试，
+          而不是让连接永久处于"无组件"状态；
+        - 不阻塞主循环：构建体 `_initialize_components` 丢到共享 executor 执行，
+          主事件循环 await asyncio.wrap_future 期间可继续处理其他连接；
+        - 有界等待：超时后返回 False，由调用方决定丢弃当前帧（下一帧会重试），
+          避免单条消息无限挂住。
+
+        Returns:
+            True 表示组件就绪；False 表示超时或构建失败。
+        """
+        if not self._lazy_init_enabled:
+            return True  # 开关关闭：组件由 _background_initialize 预建，无需等待
+        if self.tts is not None and self.asr is not None:
+            return True  # 已构建（含 need_bind 之外的正常路径）
+
+        loop = asyncio.get_running_loop()
+        async with self._components_init_lock:
+            if self._components_init_future is None:
+                self._components_init_future = loop.run_in_executor(
+                    self.executor, self._initialize_components
+                )
+                METRICS.inc("fuguoai_lazy_init_builds_total", 1.0,
+                            help_text="懒初始化：首次真实活动触发的组件构建次数")
+                self.logger.bind(tag=TAG).info("[lazy-init] 首次真实活动触发组件构建")
+        fut = self._components_init_future
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), timeout=15)
+            ok = self.tts is not None and self.asr is not None
+            if ok:
+                METRICS.inc("fuguoai_lazy_init_ready_total", 1.0,
+                            help_text="懒初始化：组件就绪次数")
+            return ok
+        except Exception as e:
+            METRICS.inc("fuguoai_lazy_init_build_errors_total", 1.0,
+                        help_text="懒初始化：组件构建超时或失败次数")
+            self.logger.bind(tag=TAG).warning(
+                f"[lazy-init] 组件构建未完成(下条消息将重试): {e}")
+            async with self._components_init_lock:
+                # 只有仍是失败的那个 future 才清空，避免清掉别人新建的成功 future
+                if self._components_init_future is fut:
+                    self._components_init_future = None
+            return False
+
     def _initialize_components(self):
         try:
             if self.tts is None:
@@ -1035,7 +1117,7 @@ class ConnectionHandler:
                 user_prompt = self.config["prompt"]
                 prompt = self.prompt_manager.get_quick_prompt(user_prompt)
                 self.change_system_prompt(prompt)
-                self.logger.bind(tag=TAG).info(
+                self.logger.bind(tag=TAG).debug(
                     f"快速初始化组件: prompt成功 {prompt[:50]}..."
                 )
 
@@ -1170,9 +1252,9 @@ class ConnectionHandler:
             provider = get_voiceprint_provider(self.config)
             if provider is not None and provider.enabled:
                 self.voiceprint_provider = provider
-                self.logger.bind(tag=TAG).info("声纹识别功能已在连接时动态启用")
+                self.logger.bind(tag=TAG).debug("声纹识别功能已在连接时动态启用")
             else:
-                self.logger.bind(tag=TAG).info("声纹识别功能未启用")
+                self.logger.bind(tag=TAG).debug("声纹识别功能未启用")
         except Exception as e:
             self.logger.bind(tag=TAG).warning(f"声纹识别初始化失败: {str(e)}")
 
@@ -1227,6 +1309,14 @@ class ConnectionHandler:
         """在后台初始化配置和组件（完全不阻塞主循环）"""
         try:
             await self._initialize_private_config_async()
+            if self._lazy_init_enabled:
+                # P0 懒初始化：连接建立只拉取差异化配置（绑定判定必需），
+                # 重组件推迟到首个真实活动（_ensure_components_ready）再建。
+                METRICS.inc("fuguoai_lazy_init_skipped_prebuild_total", 1.0,
+                            help_text="懒初始化：连接建立跳过组件预建的次数")
+                self.logger.bind(tag=TAG).debug(
+                    "[lazy-init] 连接建立跳过组件预建，等待首次真实活动")
+                return
             fut = self.executor.submit(self._initialize_components)
             fut.add_done_callback(self._on_components_init_done)
         except Exception as e:

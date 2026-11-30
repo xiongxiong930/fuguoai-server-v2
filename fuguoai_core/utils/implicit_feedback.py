@@ -208,6 +208,13 @@ def _consume(conn, config, bucket, dev, score_val, names, q):
         except Exception:
             pass
 
+    # ── 方向B 事后效果回验：把本轮满意度喂给执行环观察窗（默认关，零行为变化）──
+    try:
+        from fuguoai_core.utils import posthoc_verification as pv
+        pv.observe(config, float(score_val) / 5.0, dev)  # 1-5 归一到 [0,1]
+    except Exception:
+        pass
+
     # ── 消费：喂入同一个 A/B 闭环晋升引擎（这才是"进化"而非"测量"）──
     try:
         from fuguoai_core.utils.ab_promotion import get_ab_promotion

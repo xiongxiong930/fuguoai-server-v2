@@ -102,8 +102,10 @@ def setup_logging(config=None):
         # 配置日志输出
         logger.remove()
 
-        # 输出到控制台
-        logger.add(sys.stdout, format=log_format, level=log_level, filter=formatter)
+        # 输出到控制台：enqueue=True 异步化，避免高频日志时同步锁串行化所有线程
+        # （实测 200 路并发时 stdout sink 的 _protected_lock 卡死全局→看门狗自杀）
+        logger.add(sys.stdout, format=log_format, level=log_level,
+                   filter=formatter, enqueue=True)
 
         # 输出到文件 - 统一目录，按大小轮转
         log_file_path = os.path.join(log_dir, log_file)

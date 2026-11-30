@@ -210,6 +210,21 @@ class FamilyRAG:
         self._llm_cache = {}
         self._llm_lock = threading.Lock()
 
+        # 启动预热 embedding：local-st(bge) 首次 embed 要加载模型，实测 ~295ms 同步阻塞。
+        # 单例在「连接初始化」阶段构造（此时设备尚未说话），此时同步加载一次，把这段
+        # 一次性开销从首轮真实对话的 render() 挪到连接建立期——用户无感，首包不再被拖 0.3s。
+        # 必须同步（而非丢后台线程）：否则首轮 render 与加载线程争抢模型锁，仍会等满 295ms。
+        # 任何失败静默降级。enabled=false 时不加载，避免为未启用家庭知识的部署常驻模型内存。
+        if self.enabled:
+            self._warmup_embedding()
+
+    def _warmup_embedding(self):
+        """加载 embedding 模型（首次 embed 触发 LocalSTEmbedding._load_model）。"""
+        try:
+            self.embedding.embed(["预热"])
+        except Exception:
+            pass
+
     # ---- 测试注入点 ----
     def _set_test_llm(self, inst):
         self._test_llm = inst

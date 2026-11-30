@@ -32,7 +32,10 @@ import asyncio
 import logging
 
 from fuguoai_core.providers.tts.base import TTSProviderBase
-from fuguoai_core.utils import tts as tts_factory
+
+# 延迟导入 utils.tts：工厂会 importlib 动态加载本模块（router），
+# 若顶层 import 会在并发首次实例化时形成循环导入（部分初始化属性缺失）。
+# 实测：50 路并发连接时 TTSProvider 实例化失败即此因。
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +52,8 @@ def _load_full_config():
 
 class TTSProvider(TTSProviderBase):
     def __init__(self, config, delete_audio_file):
+        from fuguoai_core.utils import tts as tts_factory  # 延迟导入，破循环
+        self._tts_factory = tts_factory
         # config 此处为 TTS.router 子段；用其 default/routes，子后端配置从完整 config 取
         super().__init__(config, delete_audio_file)
         self._section = config or {}
@@ -74,7 +79,7 @@ class TTSProvider(TTSProviderBase):
         tc_cfg = tts_section.get("TencentTTS") or self._section.get("tencent") or {}
         try:
             self.tencent = (
-                tts_factory.create_instance("tencent", tc_cfg, da) if tc_cfg else None
+                self._tts_factory.create_instance("tencent", tc_cfg, da) if tc_cfg else None
             )
         except Exception as e:
             logger.error(f"路由器构建腾讯后端失败: {e}")
@@ -83,7 +88,7 @@ class TTSProvider(TTSProviderBase):
         cv_cfg = tts_section.get("CosyVoice") or self._section.get("cosyvoice")
         if cv_cfg:
             try:
-                self.cosyvoice = tts_factory.create_instance("cosyvoice", cv_cfg, da)
+                self.cosyvoice = self._tts_factory.create_instance("cosyvoice", cv_cfg, da)
             except Exception as e:
                 logger.error(f"路由器构建 CosyVoice 后端失败: {e}")
                 self.cosyvoice = None

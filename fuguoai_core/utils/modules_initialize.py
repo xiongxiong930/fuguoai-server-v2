@@ -127,7 +127,7 @@ def initialize_asr(config):
         config[section][picked],
         _delete_audio_flag(config),
     )
-    logger.bind(tag=TAG).info("ASR 模块装配完成")
+    logger.bind(tag=TAG).debug("ASR 模块装配完成")
     return instance
 
 

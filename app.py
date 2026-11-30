@@ -245,6 +245,29 @@ async def main():
     gc_manager = get_gc_manager(interval_seconds=300)
     await gc_manager.start()
 
+    # 多进程分片：启动 IPC 轮询（收跨进程下行消息 → 本进程 registry 发送）
+    try:
+        from fuguoai_core.utils import proc_ipc
+        if proc_ipc.enabled():
+            from fuguoai_core.utils.connection_registry import get_connection_registry
+            _reg = get_connection_registry()
+            _main_loop = asyncio.get_running_loop()  # 主 loop，供 IPC 线程回投
+
+            def _on_ipc_message(did, msg):
+                if not did:
+                    return
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(
+                        _reg.send_to_device(did, msg), _main_loop)
+                    fut.result(timeout=3)
+                except Exception:
+                    pass
+
+            proc_ipc.start_poller(_on_ipc_message)
+            print("proc ipc: enabled wid=%s" % proc_ipc.snapshot().get("wid"), flush=True)
+    except Exception as e:
+        print("proc ipc init skipped: %s" % e, flush=True)
+
     # 启动 WebSocket 与 Simple HTTP(OTA) 双服务
     ws_server = WebSocketServer(settings)
     ws_task = asyncio.create_task(ws_server.start())
@@ -290,6 +313,14 @@ async def main():
 
 
 if __name__ == "__main__":
+    # 并发优化：uvloop 替代默认 asyncio 事件循环（快 2~4x，纯替换零业务改动）。
+    # 装不上（老环境/无 wheel）自动降级默认 loop，不影响启动。
+    try:
+        import uvloop
+        uvloop.install()
+        print("event loop: uvloop")
+    except Exception:
+        print("event loop: asyncio(default)")
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

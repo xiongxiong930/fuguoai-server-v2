@@ -15,6 +15,9 @@ import os
 import re
 import sys
 import importlib
+import threading
+
+_CREATE_LOCK = threading.Lock()  # 并发首次 import 保护：见 create_instance 注释
 
 from fuguoai_config.logger import setup_logging
 from fuguoai_core.utils.textUtils import check_emoji
@@ -30,16 +33,23 @@ _PROVIDER_PKG = "fuguoai_core.providers.tts"
 
 
 def create_instance(class_name, *args, **kwargs):
-    """按配置里的 type 加载对应 TTS provider 并实例化。"""
+    """按配置里的 type 加载对应 TTS provider 并实例化。
+
+    并发安全：多连接同时首次实例化 provider 时，importlib 会把「正在初始化」
+    的模块放进 sys.modules，此时从 sys.modules 取到的是部分初始化模块
+    （TTSProvider 未定义）→ partially initialized 报错。用进程锁把
+    「import + 校验 + 实例化」串行化，彻底消除该竞态（实测 50 路并发触发）。
+    """
     if not os.path.exists(os.path.join(*_PROVIDER_PARTS, f"{class_name}.py")):
         raise ValueError(f"不支持的TTS类型: {class_name}，请检查该配置的type是否设置正确")
 
     module_name = f"{_PROVIDER_PKG}.{class_name}"
-    module = sys.modules.get(module_name)
-    if module is None:
+    with _CREATE_LOCK:
         module = importlib.import_module(module_name)
-        sys.modules[module_name] = module
-    return module.TTSProvider(*args, **kwargs)
+        provider_cls = getattr(module, "TTSProvider", None)
+        if provider_cls is None:
+            raise RuntimeError(f"TTS provider 模块未完整初始化: {module_name}")
+        return provider_cls(*args, **kwargs)
 
 
 # ---- Markdown → 朗读文本 ----

@@ -251,6 +251,67 @@ def l5_new_counts(root: str) -> Dict[str, int]:
     return out
 
 
+def next_gen_counts(root: str) -> Dict[str, Dict[str, int]]:
+    """方向A-D 只读盘点：各能力 append-only 审计文件计数（纯读文件，不 import 模块）。"""
+    out = {
+        "guard": {"red_line_params": 0, "audit_events": 0},
+        "posthoc": {"watches": 0, "rollback_suggested": 0, "verdict_ok": 0},
+        "gate": {"checks": 0, "blocked": 0},
+        "erosion": {"protected_facts": 0, "erosion_alerts": 0},
+    }
+
+    def count_lines(path, actions=None):
+        n = 0
+        if not os.path.exists(path):
+            return 0
+        try:
+            for line in open(path, "r", encoding="utf-8", errors="replace"):
+                line = line.strip()
+                if not line:
+                    continue
+                if actions is None:
+                    n += 1
+                else:
+                    try:
+                        if json.loads(line).get("action") in actions:
+                            n += 1
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return n
+
+    gp = os.path.join(root, "data", "evolution_guard", "audit.jsonl")
+    out["guard"]["audit_events"] = count_lines(gp)
+    # 红线参数数从 config 读（CLI 已加载 cfg，这里只放计数占位由 build_report 填）
+    pp = os.path.join(root, "data", "posthoc_verification", "audit.jsonl")
+    out["posthoc"]["watches"] = count_lines(pp, {"watch"})
+    out["posthoc"]["rollback_suggested"] = count_lines(pp, {"rollback_suggested"})
+    out["posthoc"]["verdict_ok"] = count_lines(pp, {"verdict_ok"})
+    rp = os.path.join(root, "data", "regression_gate", "audit.jsonl")
+    out["gate"]["checks"] = count_lines(rp, {"gate_check"})
+    out["gate"]["blocked"] = 0
+    if os.path.exists(rp):
+        for line in open(rp, "r", encoding="utf-8", errors="replace"):
+            try:
+                ev = json.loads(line)
+                if ev.get("action") == "gate_check" and not ev.get("ok"):
+                    out["gate"]["blocked"] += 1
+            except Exception:
+                pass
+    ep = os.path.join(root, "data", "ability_erosion", "audit.jsonl")
+    out["erosion"]["erosion_alerts"] = count_lines(ep, {"erosion_alert"})
+    pf = os.path.join(root, "data", "ability_erosion", "protected.json")
+    if os.path.exists(pf):
+        try:
+            doc = json.load(open(pf, "r", encoding="utf-8"))
+            out["erosion"]["protected_facts"] = sum(1 for v in doc.values()
+                                                     if isinstance(v, dict) and v.get("protected"))
+        except Exception:
+            pass
+    return out
+
+
 def fetch_metrics(base_url: str) -> Dict[str, str]:
     out: Dict[str, str] = {}
     url = base_url.rstrip("/") + "/metrics"
@@ -288,6 +349,7 @@ def build_report(root: str, base_url: str) -> Dict[str, Any]:
     l5 = l5_counts(root)
     erasure = erasure_counts(root)
     l5new = l5_new_counts(root)
+    nextgen = next_gen_counts(root)
     metrics = fetch_metrics(base_url)
 
     utils = os.path.join(root, "fuguoai_core", "utils")
@@ -317,6 +379,20 @@ def build_report(root: str, base_url: str) -> Dict[str, Any]:
     action_mem = section(cfg, "action_memory")
     action_on = bool(action_mem.get("enabled"))
     timing_on = flag(cfg, "memory_timing_gate", "enabled")
+    # 方向A-D：on 读配置、snap 读文件计数、ok 检查模块文件存在
+    guard_on = flag(cfg, "evolution_guard", "enabled")
+    posthoc_on = flag(cfg, "posthoc_verification", "enabled")
+    gate_on = flag(cfg, "regression_gate", "enabled")
+    erosion_on = flag(cfg, "ability_erosion", "enabled")
+    guard_snap, posthoc_snap = nextgen["guard"], nextgen["posthoc"]
+    gate_snap, erosion_snap = nextgen["gate"], nextgen["erosion"]
+    # 红线参数数从配置读（CLI 纯读文件不 import 模块）
+    guard_snap["red_line_params"] = sum(
+        len(v) for v in (section(cfg, "evolution_guard", "red_lines") or {}).values()
+        if isinstance(v, list))
+    ng_ok = all(os.path.exists(os.path.join(utils, n)) for n in (
+        "evolution_guard.py", "posthoc_verification.py", "regression_gate.py", "ability_erosion.py"))
+    guard_ok = posthoc_ok = gate_ok = erosion_ok = ng_ok
 
     growth = fam["conflict"] + fam["pending"]
     caps = [
@@ -386,6 +462,27 @@ def build_report(root: str, base_url: str) -> Dict[str, Any]:
          "detail": "consolidate/forget/reconstruct；explicit 永不自动忘",
          "count": 1 if consolidation_on else 0,
          "verdict": "intentionally_off" if not consolidation_on else "armed_empty"},
+        {"name": "进化安全护栏", "config": "evolution_guard.enabled", "on": guard_on,
+         "detail": "红线硬锁+血缘追溯；execute 前拦截",
+         "count": guard_snap["red_line_params"],
+         "verdict": "intentionally_off" if not guard_on
+         else verdict(True, guard_snap["audit_events"], guard_ok)},
+        {"name": "事后效果回验", "config": "posthoc_verification.enabled", "on": posthoc_on,
+         "detail": "观察窗 satisfaction 下跌自动 rollback 建议",
+         "count": posthoc_snap["watches"],
+         "verdict": "intentionally_off" if not posthoc_on
+         else verdict(True, posthoc_snap["watches"], posthoc_ok)},
+        {"name": "回归门禁", "config": "regression_gate.enabled", "on": gate_on,
+         "detail": "golden set 通过率退化即拒提案",
+         "count": gate_snap["checks"],
+         "verdict": "intentionally_off" if not gate_on
+         else verdict(True, gate_snap["checks"], gate_ok)},
+        {"name": "能力侵蚀监控", "config": "ability_erosion.enabled", "on": erosion_on,
+         "detail": "protected=%d alerts=%d" % (
+             erosion_snap["protected_facts"], erosion_snap["erosion_alerts"]),
+         "count": erosion_snap["protected_facts"],
+         "verdict": "intentionally_off" if not erosion_on
+         else verdict(True, erosion_snap["erosion_alerts"], erosion_ok)},
     ]
     return {
         "root": root,
@@ -393,7 +490,7 @@ def build_report(root: str, base_url: str) -> Dict[str, Any]:
         "metrics_reachable": bool(metrics),
         "files": {"utils_ok": f_ok, "routes_ok": r_ok, "l5_ok": l5_ok, "health_api_ok": h_ok},
         "data": {"family": fam, "global_experience": ge, "l5": l5,
-                 "memory_erasure": erasure, "l5_new": l5new, **other},
+                 "memory_erasure": erasure, "l5_new": l5new, "next_gen": nextgen, **other},
         "capabilities": caps,
         "metrics": dict(sorted(metrics.items())),
     }

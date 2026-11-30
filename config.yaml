@@ -5,6 +5,14 @@
 # 如果你使用了智控台，那么以下所有配置，都不会生效，请在智控台中修改配置
 
 # #####################################################################################
+# P0 会话懒初始化（2026-11-30）：连接建立时不再立刻建全套 TTS/ASR/memory/intent
+# 组件，推迟到首个真实说话/推流消息到达时再建。让「在线但不说话」的连接成本
+# 接近零。默认 false，行为与旧版完全一致；开启后首轮对话会多一次组件构建
+# （约 0.3~0.5s），仅影响首次，后续轮次无感。真值在 data/.config.yaml 覆盖。
+lazy_init:
+  enabled: false
+
+# #####################################################################################
 # #############################以下是服务器基本运行配置####################################
 server:
   # 服务器监听地址和端口(Server listening address and port)
@@ -728,3 +736,24 @@ Compliance:
   physical_mute_enforced: false   # 物理静音配合：合规要求硬件静音键可用
   encrypt_at_rest: false          # 数据加密标记总开关：敏感字段落库加密
   secret: ""                      # 字段加密密钥（或环境变量 FUGUOAI_COMPLIANCE_SECRET）
+
+# ===== 自进化 2.0：安全护栏 / 事后回验 / 回归门禁 / 能力侵蚀（全部默认关，零 token）=====
+evolution_guard:
+  enabled: false            # 安全护栏：红线参数任何提案/执行都不可碰
+  red_lines:                # mechanism -> 不可改参数；"*" 为全局 param 红线
+    server: [auth_key, jwt_secret, secret]
+    "*": [jwt_secret, admin_token]
+posthoc_verification:
+  enabled: false            # 事后效果回验：override 生效后观察隐式反馈
+  baseline: 0.8             # 满意度基线（归一 [0,1]）
+  min_samples: 5            # 观察窗最小轮数
+  drop_threshold: 0.3       #  avg < baseline - threshold → rollback 建议
+regression_gate:
+  enabled: false            # 回归门禁：候选参数在 golden set 上退化即拒
+  pass_rate_floor: 1.0      # 通过率绝对下限（1.0=不许掉）
+  golden: {}                # mechanism -> [{query,field,expect}] 探针集
+ability_erosion:
+  enabled: false            # 能力侵蚀监控 + 受保护记忆
+  protect_after: 3          # inferred 事实被确认 N 次升级 protected 禁自动驱逐
+  trend_window: 5           # 通过率趋势窗口
+  erosion_drop: 0.2         # 单调下降且跌幅超阈值 → alert

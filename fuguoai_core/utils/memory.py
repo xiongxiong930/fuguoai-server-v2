@@ -7,6 +7,9 @@
 装载并自行维护模块缓存，不依赖当前工作目录，也不与全局包导入状态耦合。
 """
 import importlib.util
+import threading
+
+_CREATE_LOCK = threading.Lock()  # 并发首次 import 保护
 import os
 import sys
 
@@ -45,12 +48,14 @@ def create_instance(class_name, *args, **kwargs):
     if qual_name is None:
         raise ValueError(f"不支持的记忆服务类型: {class_name}")
 
-    if qual_name in sys.modules:
-        provider_module = sys.modules[qual_name]
-    else:
-        spec = importlib.util.spec_from_file_location(qual_name, file_path)
-        provider_module = importlib.util.module_from_spec(spec)
-        sys.modules[qual_name] = provider_module
-        spec.loader.exec_module(provider_module)
-
-    return provider_module.MemoryProvider(*args, **kwargs)
+    with _CREATE_LOCK:
+        provider_module = sys.modules.get(qual_name)
+        if provider_module is None:
+            spec = importlib.util.spec_from_file_location(qual_name, file_path)
+            provider_module = importlib.util.module_from_spec(spec)
+            sys.modules[qual_name] = provider_module
+            spec.loader.exec_module(provider_module)
+        cls = getattr(provider_module, "MemoryProvider", None)
+        if cls is None:
+            raise RuntimeError(f"Memory provider 未完整初始化: {qual_name}")
+        return cls(*args, **kwargs)

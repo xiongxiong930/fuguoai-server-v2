@@ -389,6 +389,12 @@ async def handle_approve_correction(request):
     if not ok:
         return _err(404, "该纠错候选不存在或已被处置")
     _inc_api("APPROVE_CORRECTION", did)
+    # ── 方向D：人工确认的事实，计入受保护候选（默认关时 no-op）──
+    try:
+        from fuguoai_core.utils import ability_erosion as ae
+        ae.protect_confirmed(None, did, fact_id.strip(), "correction_approve")
+    except Exception:
+        pass
     return _add_cors(request, _ok({
         "device_id": did,
         "fact_id": fact_id.strip(),
