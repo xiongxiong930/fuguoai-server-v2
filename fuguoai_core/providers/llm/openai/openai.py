@@ -85,6 +85,44 @@ THINKING_DISABLED_DOMAINS = {
 }
 
 
+def strip_think_chunk(content: str, active: bool):
+    """从单个流式分片剥离 <think>...</think>，返回 (可见文本, 新的 active)。
+
+    修旧实现的真 bug：旧代码在同一 chunk 同时含 <think> 和 </think> 时，
+    先用 split("<think>")[0] 把 content 截成 think 前的空串，第二个 if 检查
+    的已是截断后的 content（不再含 </think>），导致 active 永远停在 False，
+    此后所有正常正文被吞、response_no_stream 返回空串（记忆总结日志实证：
+    Token 输出 2048 但 result 为空）。
+
+    新实现按标签出现顺序做状态机，支持一个 chunk 内多次开关，且只在 active
+    时输出文本。跨 chunk 用返回的 active 递推即可。无标签时零开销直通。
+    """
+    if not content:
+        return "", active
+    if "<think>" not in content and "</think>" not in content:
+        return (content, True) if active else ("", False)
+    out = []
+    pos = 0
+    n = len(content)
+    while pos < n:
+        if active:
+            nxt = content.find("<think>", pos)
+            if nxt == -1:
+                out.append(content[pos:])
+                break
+            if nxt > pos:
+                out.append(content[pos:nxt])
+            pos = nxt + len("<think>")
+            active = False
+        else:
+            nxt = content.find("</think>", pos)
+            if nxt == -1:
+                break  # 剩余全在思考段内，丢弃
+            pos = nxt + len("</think>")
+            active = True
+    return "".join(out), active
+
+
 class LLMProvider(LLMProviderBase):
     def __init__(self, config):
         self.model_name = config.get("model_name")
@@ -292,13 +330,10 @@ class LLMProvider(LLMProviderBase):
                 except IndexError:
                     content = ""
                 if content:
-                    if "<think>" in content:
-                        is_active = False
-                        content = content.split("<think>")[0]
-                    if "</think>" in content:
-                        is_active = True
-                        content = content.split("</think>")[-1]
-                    if is_active:
+                    # 思考标签剥离走状态机：修同 chunk 含完整 <think>...</think>
+                    # 时 active 永 False、后续正文全吞的真 bug（见 strip_think_chunk）。
+                    content, is_active = strip_think_chunk(content, is_active)
+                    if content:
                         yield content
         finally:
             responses.close()
