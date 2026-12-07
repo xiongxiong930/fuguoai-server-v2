@@ -268,15 +268,19 @@ class FamilyRAG:
 
     # ---- 录入（内部/抽取调用） ----
     def add_fact(self, device_id, content, category="", tags=None,
-                 provenance="explicit", source_query=""):
+                 provenance="explicit", source_query="",
+                 source_turn_id="", expected_revision=None):
         """录入/更新一条家庭事实（供对话抽取调用）。返回是否成功写入。
 
         provenance: explicit=用户明说 / inferred=模型抽取（默认 explicit 保持旧行为）。
         source_query: inferred 时记录触发抽取的原始问句（截断），供审计溯源。
+        source_turn_id: 触发该事实的对话轮次标识（可选），与 source_query 一起构成来源链。
+        expected_revision: 轻量乐观锁（可选）——仅显式传入才校验，不匹配则拒绝写入。
         """
         return self.upsert_fact(
             device_id, content, category, tags,
             provenance=provenance, source_query=source_query,
+            source_turn_id=source_turn_id, expected_revision=expected_revision,
         ) is not None
 
     # ---- 矛盾自检测（自进化②，纯本地零 token） ----
@@ -323,6 +327,11 @@ class FamilyRAG:
             "active": f.get("active", True),
             "pending_correction": bool(f.get("pending_correction", False)),
             "source_query": f.get("source_query", ""),
+            # 轻量 revision（12-06 规格）：来源轮次 id + 版本号，供管理页/导出/审计
+            # 逐条核查"这条事实来自哪轮、被更新过几次"。旧事实时回落到空/0。
+            # 与 provenance 一样只加元数据，不参与召回排序（零行为变化）。
+            "source_turn_id": f.get("source_turn_id", ""),
+            "revision": int(f.get("revision") or 0),
             # 记忆可信层：明说 vs 抽取的来源与可信度（旧事实无此字段时回落 explicit/1.0）
             "provenance": f.get("provenance", "explicit"),
             "confidence": f.get("confidence", 1.0),
@@ -472,12 +481,16 @@ class FamilyRAG:
             return False
 
     def upsert_fact(self, device_id, content, category="", tags=None,
-                    provenance="explicit", source_query=""):
+                    provenance="explicit", source_query="",
+                    source_turn_id="", expected_revision=None):
         """主动录入/更新一条家庭事实。返回完整条目 dict（含 id）或 None（失败/内容过短）。
 
         相同 content 的 sha1 相同 => 视为同一条，更新其 category/tags/vec/ts/weight（不新增副本）；
         不同 content 各自独立。供小程序「家庭知识」管理页调用。
         provenance=explicit（用户明说，confidence=1.0）/ inferred（模型抽取，confidence 取配置）。
+        source_turn_id: 来源轮次 id（抽取路径自动填确定性指纹），逐条可核查"来自哪一轮"。
+        expected_revision: 轻量乐观锁——传入时若与当前 revision 不符则拒绝写入（返回 None）；
+          不传（默认 None）则照常覆盖，保持既有行为。仅新建时忽略该参数。
         """
         did = normalize_device_id(device_id)
         if not self.enabled:
@@ -506,6 +519,7 @@ class FamilyRAG:
             prov = "explicit"
         conf = 1.0 if prov == "explicit" else self.inferred_confidence
         src_q = str(source_query or "")[:200]
+        src_turn = str(source_turn_id or "")[:128]
         now = int(time.time())
         try:
             with self._io_lock:
@@ -513,12 +527,33 @@ class FamilyRAG:
                 facts = data.setdefault("facts", [])
                 existing = next((f for f in facts if f.get("id") == fid), None)
                 if existing:
+                    # 轻量乐观锁（12-06 规格）：显式传 expected_revision 时，值不符则拒绝写入。
+                    # 不传（None）则照常覆盖——旧行为零变化；并发写者可用它做 CAS。
+                    if expected_revision is not None:
+                        try:
+                            cur_rev = int(existing.get("revision") or 0)
+                        except (TypeError, ValueError):
+                            cur_rev = 0
+                        if cur_rev != int(expected_revision):
+                            logger.bind(tag=TAG).warning(
+                                f"家庭知识 revision 冲突(拒绝覆盖) device={did} "
+                                f"expected={expected_revision} current={cur_rev}"
+                            )
+                            return None
                     existing["ts"] = now
                     existing["weight"] = min(2.0, float(existing.get("weight", 1.0)) + 0.1)
                     existing["category"] = cat
                     existing["tags"] = list(tags)
                     existing["vec"] = vec
                     existing["emb_type"] = self._emb_type
+                    # 轻量 revision：每次成功覆盖递增 1（旧事实无字段视作 0 → 1）。
+                    try:
+                        existing["revision"] = int(existing.get("revision") or 0) + 1
+                    except (TypeError, ValueError):
+                        existing["revision"] = 1
+                    # 来源轮次：仅显式传入时刷新（抽取路径每次带新指纹）；不传则保留旧值。
+                    if src_turn:
+                        existing["source_turn_id"] = src_turn
                     # 可信层：明说优先于抽取——若该事实此前是 inferred，被用户明说覆盖时升级为 explicit。
                     # 反向不降级（已有 explicit 不会被 inferred 抽取覆盖成低可信）。
                     old_prov = str(existing.get("provenance", "explicit")).lower()
@@ -540,9 +575,12 @@ class FamilyRAG:
                         "weight": 1.0,
                         "provenance": prov,
                         "confidence": conf,
+                        "revision": 1,  # 轻量 revision：新建即 1
                     }
                     if src_q:
                         fact["source_query"] = src_q
+                    if src_turn:
+                        fact["source_turn_id"] = src_turn
                     facts.append(fact)
                     # ── 矛盾自检测（仅新插入时跑；更新已有事实跳过）──
                     conflicts = self.detect_conflicts(vec, content, fid, facts)
@@ -1102,8 +1140,13 @@ class FamilyRAG:
                     return None
             return inst
 
-    def extract_and_store(self, device_id, query, reply, config):
-        """同步抽取并入库（在线程池内调用）。返回新增条数。绝不抛异常。"""
+    def extract_and_store(self, device_id, query, reply, config, source_turn_id=""):
+        """同步抽取并入库（在线程池内调用）。返回新增条数。绝不抛异常。
+
+        source_turn_id: 来源轮次标识。不传时用 device+query 的确定性指纹（零 token、
+          可复现），供逐条核查"这条事实由哪句提问抽取而来"；连接层将来可显式传
+          conn.session_id 覆盖，本方法兼容两种调用。
+        """
         if not self.enabled or not self.extract_enabled:
             return 0
         if not query or not reply:
@@ -1130,24 +1173,34 @@ class FamilyRAG:
         facts = _parse_facts(raw)
         if not facts:
             return 0
+        # 来源轮次 id：显式传入优先；否则确定性指纹（device|query 的 sha1），
+        # 同一提问复现同一 id，逐条可核查来源，不调 LLM（零 token）。
+        turn_id = str(source_turn_id or "")[:128] or (
+            "t_" + hashlib.sha1(
+                f"{normalize_device_id(device_id)}|{query}".encode("utf-8")
+            ).hexdigest()[:16]
+        )
         n = 0
         for fa in facts:
             # 抽取的事实一律标 inferred + 记录触发问句，与管理页/小程序明说录入严格区分。
             if self.add_fact(
                 device_id, fa["content"], fa["category"], fa.get("tags"),
                 provenance="inferred", source_query=query,
+                source_turn_id=turn_id,
             ):
                 n += 1
         return n
 
-    async def extract_async(self, device_id, query, reply, config):
+    async def extract_async(self, device_id, query, reply, config, source_turn_id=""):
         """后台异步抽取：超时熔断三段式，绝不阻塞主对话。"""
         loop = asyncio.get_running_loop()
         try:
             return await asyncio.wait_for(
                 loop.run_in_executor(
                     self._executor,
-                    lambda: self.extract_and_store(device_id, query, reply, config),
+                    lambda: self.extract_and_store(
+                        device_id, query, reply, config, source_turn_id,
+                    ),
                 ),
                 timeout=self.extract_timeout,
             )

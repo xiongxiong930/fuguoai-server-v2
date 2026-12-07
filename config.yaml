@@ -572,6 +572,9 @@ FamilyRAG:
   # 记忆可信层（11月范式·卡位C）：每条事实打 provenance（explicit 用户明说 / inferred 模型抽取）+ confidence。
   # 只加元数据、不改召回排序（零行为变化），管理页/导出可区分"明说事实"与"推断结论"。
   # 明说覆盖抽取会升级为 explicit；抽取不会把明说降级。
+  # 轻量来源链（12-06 规格）：source_turn_id（抽取时用 device|query 确定性指纹，可核查"来自哪轮"）
+  # + revision（新建=1，同内容每次覆盖 +1）；upsert 显式传 expected_revision 可做乐观锁 CAS，
+  # 不传则照常覆盖。二者只进管理 API/导出/擦除审计，不参与召回排序（零 token、零行为变化）。
   provenance:
     enabled: true
     inferred_confidence: 0.6  # 抽取结论的可信度降权（0-1），明说恒 1.0

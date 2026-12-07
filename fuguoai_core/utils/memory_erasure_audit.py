@@ -66,6 +66,7 @@ def record_erasure(device_id: str, operator: str, action: str,
                 {k: f.get(k) for k in (
                     "id", "content", "category", "tags", "ts",
                     "provenance", "confidence", "source_query",
+                    "source_turn_id", "revision",
                 ) if k in f}
                 for f in facts if isinstance(f, dict)
             ],
