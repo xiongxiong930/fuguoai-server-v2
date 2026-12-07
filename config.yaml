@@ -564,6 +564,11 @@ FamilyRAG:
   min_score: 0.0           # 相关度闸门：0=关闭；159 生产 0.50（bge 实测 recall 24/24；单阈值共享词泄漏 1/20，叠加 intent_gate 后 0/20）
   rel_gap: 0.0
   intent_gate: true        # 通用意图门：天气/时间/设备/导航等任务问句不召回家庭事实，挡共享词误召回
+  # 记忆状态层（12-05/06/07 P1，零 token、无独立开关）：active=False 有三类语义——
+  #   ① 被替代的历史事实（败方.superseded_by=胜方id）→ 可由 retrieve_structured 带"曾经"标签召回；
+  #   ② 用户撤回/擦除 → 物理删除，永不召回；
+  #   ③ 关系终止软挂起 / 待核纠错 → 永不召回（合规）。
+  # 原 retrieve()/render() 仍只注入 active=True，零行为变化；沿边展开只进管理 API/导出/体检。
   # 记忆可信层（11月范式·卡位C）：每条事实打 provenance（explicit 用户明说 / inferred 模型抽取）+ confidence。
   # 只加元数据、不改召回排序（零行为变化），管理页/导出可区分"明说事实"与"推断结论"。
   # 明说覆盖抽取会升级为 explicit；抽取不会把明说降级。

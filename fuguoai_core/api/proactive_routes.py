@@ -4,6 +4,13 @@
 - GET    .../proactive                 读取配置（开关/密度/静默时段/触发源）
 - PUT    .../proactive                 更新配置
 - POST   .../proactive/trigger         立即触发（调试 / "现在跟我聊"），可带 reason/text 覆盖
+- GET    .../proactive/boundary        交互边界状态（active/paused/terminated）
+- POST   .../proactive/pause           暂停系统主动（body: duration_seconds? 0=无限，reason?）
+- POST   .../proactive/resume          解除暂停
+- POST   .../proactive/terminate       关系终止（body: {"confirm":"YES"}）停主动+记忆软挂起，不删
+- POST   .../proactive/restore         显式恢复关系（body: {"confirm":"YES"}）记忆原样回退
+  ↑ 11-30 指引 5.1「交互退出与关系终止机制」；用户权利，默认 active 不设开关，
+    终止须 confirm=YES + 显式 restore（不自动到期）；全程零 token、不删数据。
 
 worker 随 app 启动(on_startup)：订阅 reminder.fired + 起扫描。
 事件：proactive.said 经既有 /api/v1/events WS 推送；小程序加 case 即可。
@@ -64,8 +71,18 @@ def register(app):
     app.router.add_get("/api/v1/devices/{device_id}/proactive", handle_get)
     app.router.add_put("/api/v1/devices/{device_id}/proactive", handle_put)
     app.router.add_post("/api/v1/devices/{device_id}/proactive/trigger", handle_trigger)
+    app.router.add_get("/api/v1/devices/{device_id}/proactive/boundary", handle_boundary_get)
+    app.router.add_post("/api/v1/devices/{device_id}/proactive/pause", handle_pause)
+    app.router.add_post("/api/v1/devices/{device_id}/proactive/resume", handle_resume)
+    app.router.add_post("/api/v1/devices/{device_id}/proactive/terminate", handle_terminate)
+    app.router.add_post("/api/v1/devices/{device_id}/proactive/restore", handle_restore)
     for p in ("/api/v1/devices/{device_id}/proactive",
-              "/api/v1/devices/{device_id}/proactive/trigger"):
+              "/api/v1/devices/{device_id}/proactive/trigger",
+              "/api/v1/devices/{device_id}/proactive/boundary",
+              "/api/v1/devices/{device_id}/proactive/pause",
+              "/api/v1/devices/{device_id}/proactive/resume",
+              "/api/v1/devices/{device_id}/proactive/terminate",
+              "/api/v1/devices/{device_id}/proactive/restore"):
         app.router.add_options(p, handle_options)
     app.on_startup.append(_start_engine)
 
@@ -146,3 +163,88 @@ async def handle_trigger(request):
 
 async def handle_options(request):
     return _add_cors(web.Response(status=204))
+
+
+# ── 交互退出 / 关系终止（11-30 指引 5.1） ──
+
+def _boundary_operator(request):
+    """操作者身份只用于审计留痕，鉴权已在 _require_device 完成。"""
+    try:
+        user = api_guard(request)
+        if isinstance(user, web.Response):
+            return ""
+        return str((user or {}).get("user_id") or (user or {}).get("openid") or "")[:80]
+    except Exception:
+        return ""
+
+
+async def _json_body(request):
+    try:
+        body = await request.json()
+    except Exception:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+async def handle_boundary_get(request):
+    device_id, err = await _require_device(request)
+    if err:
+        return err
+    from fuguoai_core.utils.interaction_boundary import status
+    return _add_cors(web.json_response(
+        {"ok": True, "data": status(device_id)}, dumps=_dumps))
+
+
+async def handle_pause(request):
+    device_id, err = await _require_device(request)
+    if err:
+        return err
+    body = await _json_body(request)
+    from fuguoai_core.utils.interaction_boundary import pause, MAX_PAUSE_SECONDS
+    state = pause(device_id, _boundary_operator(request),
+                  body.get("duration_seconds", 0), str(body.get("reason") or "user_request"))
+    if state is None:
+        return _err(400, "invalid_duration",
+                    f"duration_seconds 须为 0~{MAX_PAUSE_SECONDS} 的整数")
+    return _add_cors(web.json_response({"ok": True, "data": state}, dumps=_dumps))
+
+
+async def handle_resume(request):
+    device_id, err = await _require_device(request)
+    if err:
+        return err
+    from fuguoai_core.utils.interaction_boundary import resume
+    state = resume(device_id, _boundary_operator(request))
+    return _add_cors(web.json_response({"ok": True, "data": state}, dumps=_dumps))
+
+
+async def handle_terminate(request):
+    """关系终止：须 {"confirm":"YES"}；停主动 + 家庭记忆软挂起，不删数据。"""
+    device_id, err = await _require_device(request)
+    if err:
+        return err
+    body = await _json_body(request)
+    if body.get("confirm") != "YES":
+        return _err(400, "confirm_required", '请带 {"confirm":"YES"} 确认终止关系')
+    from fuguoai_core.utils.interaction_boundary import terminate
+    state = terminate(device_id, _boundary_operator(request))
+    try:
+        get_proactive_engine().note_activity(device_id)  # 停止主动后重置活跃基线
+    except Exception:
+        pass
+    logger.info(f"[boundary] 关系终止 device={device_id} suspended={state.get('suspended_facts')}")
+    return _add_cors(web.json_response({"ok": True, "data": state}, dumps=_dumps))
+
+
+async def handle_restore(request):
+    """显式恢复关系：须 {"confirm":"YES"}；记忆原样回退（只动带挂起标记的条目）。"""
+    device_id, err = await _require_device(request)
+    if err:
+        return err
+    body = await _json_body(request)
+    if body.get("confirm") != "YES":
+        return _err(400, "confirm_required", '请带 {"confirm":"YES"} 确认恢复关系')
+    from fuguoai_core.utils.interaction_boundary import restore
+    state = restore(device_id, _boundary_operator(request))
+    logger.info(f"[boundary] 关系恢复 device={device_id} restored={state.get('restored_facts')}")
+    return _add_cors(web.json_response({"ok": True, "data": state}, dumps=_dumps))

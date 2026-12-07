@@ -193,6 +193,14 @@ class ProactiveEngine:
     def evaluate(self, device_id, now=None):
         """收集该设备当前所有候选触发（不校验护栏），返回 Candidate 列表。"""
         now = now or int(time.time())
+        # 交互退出闸门（11-30 指引 5.1）：用户暂停/关系终止后，系统不再主动推导。
+        # 默认 active → 零行为变化；状态层异常由 is_quiet 内部吞掉并 fail-open。
+        try:
+            from fuguoai_core.utils.interaction_boundary import is_quiet
+            if is_quiet(device_id, now):
+                return []
+        except Exception:
+            pass
         cfg = self._store.get_config(device_id)
         cands = []
         if not cfg.get("enabled", False):
@@ -364,6 +372,14 @@ class ProactiveEngine:
         # 枚举设备
         devices = self._list_devices()
         for device_id in devices:
+            # 交互退出闸门：暂停/终止期间整设备跳过（含不消费提醒队列，
+            # 否则暂停期把 reminder.fired 吃掉，恢复后该提醒的搭话就丢了）。
+            try:
+                from fuguoai_core.utils.interaction_boundary import is_quiet
+                if is_quiet(device_id, int(time.time())):
+                    continue
+            except Exception:
+                pass
             cfg = self._store.get_config(device_id)
             if not cfg.get("enabled", False):
                 continue

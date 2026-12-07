@@ -45,6 +45,7 @@ from fuguoai_core.utils.metrics import METRICS
 from fuguoai_core.utils.memory_erasure_audit import (
     record_erasure, read_audit as read_erasure_audit, audit_summary as erasure_summary,
 )
+from fuguoai_core.utils.erase_device_data import erase_device_data
 
 
 TAG = "family_knowledge_routes"
@@ -114,6 +115,23 @@ def _resolve(request, raw_device_id):
         logger.error(f"家庭知识归属查询失败: {e}")
         return _err(500, "归属查询失败"), None
     return _err(404, "设备不存在或无权访问"), None
+
+
+def _relationship_status(did):
+    """导出用交互边界摘要；状态层异常时给 default，绝不影响导出主流程。"""
+    try:
+        from fuguoai_core.utils.interaction_boundary import status
+        return status(did)
+    except Exception:
+        return {"status": "active", "quiet": False}
+
+
+def _memory_state_summary(did, store):
+    """导出用记忆状态摘要；异常时给 default，绝不影响导出主流程。"""
+    try:
+        return store.memory_state_snapshot(did)
+    except Exception:
+        return {"counts": {}, "edges": 0, "stale": 0, "total": 0}
 
 
 def _store_or_err():
@@ -249,8 +267,19 @@ async def handle_clear(request):
         logger.error(f"家庭知识清空失败 device={did}: {ex}")
         return _err(500, "清空失败")
     record_erasure(did, _operator(request), "clear", erased)
+    # 跨模块擦除半径：清空家庭记忆时同步清理该设备在各 sidecar 的数据副本。
+    # 双重 fail-soft：erase_device_data 内部已吞异常，这里再包一层兜底，
+    # 即使级联调用本身抛错也不阻断主清空；结果随响应返回供核查"副本删干净了吗"。
+    try:
+        cascade = erase_device_data(did, _operator(request), "clear")
+    except Exception as ex:
+        logger.error(f"跨模块擦除半径失败 device={did}: {ex}")
+        cascade = {"device_id": did, "results": {}, "total": 0,
+                   "errors": ["cascade_unexpected"]}
     _inc_api("DELETE_ALL", did)
-    return _add_cors(request, _ok({"device_id": did, "removed": n}))
+    return _add_cors(request, _ok({
+        "device_id": did, "removed": n, "cascade": cascade,
+    }))
 
 
 async def handle_schema(request):
@@ -437,6 +466,10 @@ async def handle_export(request):
         },
         "erasure_audit": erasure_summary(did),
         "erasure_log": read_erasure_audit(did, limit=50),
+        # 交互边界：终止/暂停状态随导出可见（用户有权知道自己被挂起了什么）
+        "relationship": _relationship_status(did),
+        # 记忆状态层：历史/隐藏/stale 计数（用户有权知道自己记了什么、哪些被更正）
+        "memory_state": _memory_state_summary(did, store),
     }))
 
 

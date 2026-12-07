@@ -333,6 +333,10 @@ class FamilyRAG:
             "resolution": f.get("resolution", ""),
             "resolved_by": f.get("resolved_by", ""),
             "resolved_at": f.get("resolved_at", 0),
+            # 关系终止软挂起：不删数据，恢复可精确回退
+            "suspend_reason": f.get("suspend_reason", ""),
+            "suspend_by": f.get("suspend_by", ""),
+            "suspend_ts": int(f.get("suspend_ts") or 0),
         }
 
     def list_facts(self, device_id):
@@ -763,6 +767,70 @@ class FamilyRAG:
             logger.bind(tag=TAG).warning(f"家庭知识删除失败: {e}")
             return False
 
+    # ---- 关系终止：软挂起 / 恢复（零 token，不删数据，可回退） ----
+    def suspend_all(self, device_id, operator="user"):
+        """把该设备全部 active=True 的家庭事实软挂起（active=False）。
+
+        只动本来 active 的条目；本来 active=False 的（纠错候选 pending_correction、
+        被 override 软淘汰的对端）保持原样、不写 suspend 标记，恢复时不会被误转正。
+        每条记 suspend_reason/operator/ts，物理数据保留 → 可核查、可恢复。
+        返回本次挂起条数；异常返回 0（fail-soft，不阻断关系终止状态落地）。
+        """
+        did = normalize_device_id(device_id)
+        try:
+            now = int(time.time())
+            with self._io_lock:
+                data = self._get_mem(did)
+                facts = data.get("facts", [])
+                n = 0
+                for f in facts:
+                    if not isinstance(f, dict) or not f.get("active", True):
+                        continue
+                    f["active"] = False
+                    f["suspend_reason"] = "relationship_termination"
+                    f["suspend_by"] = str(operator or "")[:80]
+                    f["suspend_ts"] = now
+                    n += 1
+                if n == 0:
+                    return 0
+                snapshot = copy.deepcopy(data)
+            self._save(did, snapshot)  # 锁外落盘，避免持锁阻塞事件循环
+            return n
+        except Exception as e:
+            logger.bind(tag=TAG).warning(f"家庭记忆软挂起失败: {e}")
+            return 0
+
+    def restore_all(self, device_id, operator="user"):
+        """恢复被关系终止软挂起的条目（只认 suspend_reason 标记）。
+
+        精确回退：清掉 suspend_* 三个字段、active 置回 True。不带标记的条目
+        （用户自己软淘汰的、待核纠错候选）一律不动。返回恢复条数；异常返回 0。
+        """
+        did = normalize_device_id(device_id)
+        try:
+            with self._io_lock:
+                data = self._get_mem(did)
+                facts = data.get("facts", [])
+                n = 0
+                for f in facts:
+                    if not isinstance(f, dict):
+                        continue
+                    if f.get("suspend_reason") != "relationship_termination":
+                        continue
+                    f["active"] = True
+                    f.pop("suspend_reason", None)
+                    f.pop("suspend_by", None)
+                    f.pop("suspend_ts", None)
+                    n += 1
+                if n == 0:
+                    return 0
+                snapshot = copy.deepcopy(data)
+            self._save(did, snapshot)
+            return n
+        except Exception as e:
+            logger.bind(tag=TAG).warning(f"家庭记忆恢复失败: {e}")
+            return 0
+
     def clear(self, device_id):
         """清空该设备全部家庭知识；返回删除条数。"""
         did = normalize_device_id(device_id)
@@ -926,6 +994,71 @@ class FamilyRAG:
         except Exception:
             pass
         return [f["content"] for f in top]
+
+    # ---- 记忆状态层（可选、默认关；不改 retrieve/render 的既有行为） ----
+    def retrieve_structured(self, device_id, query, include_former=True):
+        """沿关系边展开的结构化检索（12-05/06/07 P1 零 token 子集）。
+
+        与 retrieve() 的区别：
+          - retrieve() 只返回 active=True 的 content 字符串，供 prompt 注入；本方法**不动它**；
+          - 本方法先复用同一 embedding/top-k 取种子，再沿 superseded_by/conflict_with
+            扩一跳，返回带 role=current|former|conflict 的条目，供管理 API / 体检 /
+            未来"以前 vs 现在"展示层使用。不改任何召回排序权重。
+        任何异常返回 []（fail-soft，宁可不召回）。
+        """
+        if not self.enabled or not query:
+            return []
+        try:
+            from fuguoai_core.utils.memory_state import entries_for_display
+            did = normalize_device_id(device_id)
+            data = self._get_mem(did)
+            data = self._ensure_vectors(did, data)
+            all_facts = list(data.get("facts", []))
+            # 种子检索完全复用 retrieve 的 active 过滤 + 相似度路径（零行为漂移）
+            seeds = [f for f in all_facts if f.get("active", True)]
+            if not seeds or (self.intent_gate and _is_generic_intent(query)):
+                return []
+            qvec = self.embedding.embed([query])[0]
+            top = self._cosine_topk(qvec, seeds, self.top_k, self.min_score, self.rel_gap)
+            return entries_for_display(all_facts, [str(f.get("id", "")) for f in top],
+                                       include_former=include_former)
+        except Exception:
+            return []
+
+    def register_derived_from(self, device_id, fact_id, source_ids):
+        """零 token 血缘登记：给已有事实挂 derived_from=[源事实 id]（供 stale 传播）。
+
+        只加 id 引用、不调 LLM/embedding。源不存在则忽略；返回是否写入。
+        正常场景由上层在抽取/更正时显式调用，FamilyRAG 不自动推断血缘。
+        """
+        did = normalize_device_id(device_id)
+        try:
+            sids = [str(x) for x in (source_ids or []) if isinstance(x, str) and x]
+            if not sids or not fact_id:
+                return False
+            with self._io_lock:
+                data = self._get_mem(did)
+                facts = data.get("facts", [])
+                target = next((f for f in facts if f.get("id") == fact_id), None)
+                if target is None:
+                    return False
+                cur = set(str(x) for x in (target.get("derived_from") or []) if isinstance(x, str))
+                cur.update(sids)
+                target["derived_from"] = sorted(cur)
+                snapshot = copy.deepcopy(data)
+            self._save(did, snapshot)
+            return True
+        except Exception:
+            return False
+
+    def memory_state_snapshot(self, device_id):
+        """只读体检：当前/历史/隐藏/stale/边计数（供 self-evolution health）。"""
+        try:
+            from fuguoai_core.utils.memory_state import snapshot as _snap
+            did = normalize_device_id(device_id)
+            return _snap(list(self._get_mem(did).get("facts", [])))
+        except Exception:
+            return {"counts": {}, "edges": 0, "stale": 0, "total": 0}
 
     def render(self, device_id, query):
         """渲染 <family_knowledge> 块；未启用/无相关事实返回空串。"""

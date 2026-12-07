@@ -10,10 +10,11 @@
 做什么
 ------
 append-only JSONL：``data/memory_erasure/audit.jsonl``，每条记录：
-  - action:        delete（单条） / clear（批量）
+  - action:        delete（单条） / clear（批量） / cascade_clear（跨模块副本级联擦除）
   - device_id / operator（谁删的，user_id 或 openid）
   - facts:         被删事实的可核查快照（_clean_fact：含 provenance/confidence,
                    source_query, category, ts；不含向量/密钥）
+                   cascade_clear 时为各 sidecar 副本的清点（id=副本名，content=条数）
   - count / ts
 
 设计原则
@@ -52,7 +53,7 @@ def record_erasure(device_id: str, operator: str, action: str,
                    facts: List[Dict[str, Any]]) -> bool:
     """记一条擦除审计；异常全吞返回 False，绝不阻塞删除主流程。"""
     try:
-        if action not in ("delete", "clear"):
+        if action not in ("delete", "clear", "cascade_clear"):
             return False
         row = {
             "ts": int(time.time()),
@@ -105,14 +106,19 @@ def read_audit(device_id: str = "", limit: int = 200) -> List[Dict[str, Any]]:
 
 def audit_summary(device_id: str = "") -> Dict[str, int]:
     """审计汇总：总擦除次数/条数，按 action 分。供 export 与体检消费。"""
-    out = {"events": 0, "facts_erased": 0, "delete": 0, "clear": 0}
+    out = {"events": 0, "facts_erased": 0, "delete": 0, "clear": 0,
+           "cascade_clear": 0}
     try:
         for ev in read_audit(device_id, limit=100000):
             out["events"] += 1
-            out["facts_erased"] += int(ev.get("count", 0) or 0)
             a = ev.get("action")
+            # cascade_clear 的 count 是 sidecar 副本条数，不是家庭事实数，
+            # 不计入 facts_erased，避免导出时把"清了几个副本"误报成"删了几条记忆"。
             if a in ("delete", "clear"):
+                out["facts_erased"] += int(ev.get("count", 0) or 0)
                 out[a] += 1
+            elif a == "cascade_clear":
+                out["cascade_clear"] += 1
     except Exception:
         pass
     return out

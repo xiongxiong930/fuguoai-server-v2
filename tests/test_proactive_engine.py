@@ -35,7 +35,9 @@ class FakeEventBusModule:
 
 
 def run(coro):
-    return asyncio.get_event_loop().run_until_complete(coro)
+    # Python 3.13 起 asyncio.get_event_loop() 在无当前 loop 时直接抛 RuntimeError，
+    # 不再自动创建。用 asyncio.run() 每次新建并关闭 loop，兼容 3.7+。
+    return asyncio.run(coro)
 
 
 class TestStoreAndConfig(unittest.TestCase):

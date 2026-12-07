@@ -260,6 +260,21 @@ def build_snapshot(device_id, config=None):
         counts.setdefault("meta_rules_tracked", 0)
         counts.setdefault("meta_stale_rules", 0)
         counts.setdefault("consolidation_enabled", 0)
+    # 记忆状态层（12-05/06/07 P1：关系边 + 历史事实 + stale）：只读快照，异常吞。
+    try:
+        from fuguoai_core.utils import family_rag as _fr
+        _store = _fr.get_family_rag()
+        _ms = _store.memory_state_snapshot(device_id) if _store is not None else {}
+        _c = _ms.get("counts", {}) or {}
+        counts["memory_current"] = int(_c.get("current", 0))
+        counts["memory_former"] = int(_c.get("former", 0))
+        counts["memory_hidden"] = int(_c.get("hidden", 0))
+        counts["memory_stale"] = int(_ms.get("stale", 0))
+        counts["memory_edges"] = int(_ms.get("edges", 0))
+    except Exception:
+        for _k in ("memory_current", "memory_former", "memory_hidden",
+                   "memory_stale", "memory_edges"):
+            counts.setdefault(_k, 0)
     # 方向A-D（进化安全护栏/事后回验/回归门禁/能力侵蚀）：只读快照，异常吞。
     try:
         from fuguoai_core.utils import evolution_guard as _eg, posthoc_verification as _pv

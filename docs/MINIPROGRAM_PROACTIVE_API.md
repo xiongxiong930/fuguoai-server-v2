@@ -209,3 +209,39 @@ ws.addEventListener('message', (e) => {
 - 当前 **未部署 159**（等明日对讲 A/B 闭环 → v1.0.0 → 合 `feature/tier1` 与 `feature/proactive` → 部署）。
 - 代码已在 `origin/feature/proactive`，团队可 `git fetch && git checkout -b feature/proactive origin/feature/proactive` 拉取调优。
 - 离线测试 `test_proactive_engine.py` 16/16 PASS；`py_compile` 通过。
+
+## 9. 交互退出与关系终止（2026-12-04 新增，未部署）
+
+依据 11-30《拟人化互动服务管理暂行办法》指引 5.1「评估情感依恋/关系依赖/退出困难风险，
+设置交互退出与关系终止机制，不得以延长使用时长或增强情感依恋作为优化目标」。
+
+**语义红线**：退出/终止是**用户权利**，不是封号，也不是删除：
+- 停的是**系统主动打扰**（沉默回归/随机/家庭矛盾提醒/提醒跟进）；
+- 用户主动开口、手动 trigger（"现在跟我聊"）**不受限**；
+- 家庭记忆只是 `active=False` 软挂起，**物理不删**，显式 restore 原样回退。
+
+端点（复用同一套小程序 JWT + 设备归属守卫）：
+
+| 方法 | 路径 | body | 说明 |
+|---|---|---|---|
+| GET | `/api/v1/devices/{did}/proactive/boundary` | - | 读状态（active/paused/terminated、quiet、剩余秒） |
+| POST | `/api/v1/devices/{did}/proactive/pause` | `{duration_seconds?, reason?}` | 暂停主动；0/缺省=无限，上限 30 天，到期自动恢复 |
+| POST | `/api/v1/devices/{did}/proactive/resume` | `{}` | 解除暂停 |
+| POST | `/api/v1/devices/{did}/proactive/terminate` | `{"confirm":"YES"}` | 关系终止：停主动 + 家庭记忆软挂起 |
+| POST | `/api/v1/devices/{did}/proactive/restore` | `{"confirm":"YES"}` | 显式恢复：记忆原样回退 + 解除终止 |
+
+设计要点（实现真值）：
+- 单一真值源 `fuguoai_core/utils/interaction_boundary.py`，每设备 `data/interaction_boundary/{did}/state.json`，
+  原子写 + append-only 事件（最近 20 条）；无文件=active，异常 fail-open，零行为变化；
+- `proactive_engine.evaluate()` 与 `_scan_once()` 双闸门：终止/暂停期间整设备跳过，
+  且**不消费** `reminder.fired` 队列（否则恢复后该提醒的搭话丢失）；
+- `family_rag.suspend_all/restore_all` 只动本来 `active=True` 的条目并记 `suspend_reason`；
+  本来 `active=False` 的纠错候选/被软淘汰对端**不会被误转正**；
+- `GET /family-knowledge/{did}/export` 增加 `relationship` 字段，用户能看到挂起状态；
+- 终止**必须显式 restore**，不设自动到期（与 pause 的关键区别）。
+
+前端（小程序）建议文案：入口放 profile，标题「让我安静一阵」与「结束这段关系」分开；
+后者须二次确认，文案明确「这不是删除账号，你的记忆仍在，随时可以恢复」。
+
+状态：本轮代码已落盘并通过本地单测（状态层 9 + 记忆挂起 5 + API 接线 6），
+**未 commit、未部署 159/canary**。
