@@ -567,7 +567,9 @@ FamilyRAG:
   # 记忆状态层（12-05/06/07 P1，零 token、无独立开关）：active=False 有三类语义——
   #   ① 被替代的历史事实（败方.superseded_by=胜方id）→ 可由 retrieve_structured 带"曾经"标签召回；
   #   ② 用户撤回/擦除 → 物理删除，永不召回；
-  #   ③ 关系终止软挂起 / 待核纠错 → 永不召回（合规）。
+  #   ③ 关系终止软挂起 / 待核纠错 / 未兑现承诺(commitment, 12-08) → 永不召回（合规）。
+  # 未兑现承诺/待办（12-08）：add_open_loop 登记 category=commitment + active=False + open_loop
+  # 状态字段（对象/到期/状态/完成时间），只进 export 与 /open-loops 管理端点，不改 retrieve。
   # 原 retrieve()/render() 仍只注入 active=True，零行为变化；沿边展开只进管理 API/导出/体检。
   # 记忆可信层（11月范式·卡位C）：每条事实打 provenance（explicit 用户明说 / inferred 模型抽取）+ confidence。
   # 只加元数据、不改召回排序（零行为变化），管理页/导出可区分"明说事实"与"推断结论"。

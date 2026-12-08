@@ -16,6 +16,9 @@
 - POST   /api/v1/family-knowledge/{device_id}/corrections/approve 人工确认转正（body: fact_id 必填, supersede?）
 - GET    /api/v1/family-knowledge/{device_id}/export      导出家庭记忆（事实/矛盾/纠错，不含向量）
           ↑ 含 provenance_summary（明说/抽取分布）+ erasure_audit/log（擦除审计摘要与明细）
+- GET    /api/v1/family-knowledge/{device_id}/open-loops   列出待办与承诺（12-08，状态层，不进召回）
+- POST   /api/v1/family-knowledge/{device_id}/open-loops   登记承诺（body: content/object/due_at）
+- POST   /api/v1/family-knowledge/{device_id}/open-loops/{fact_id}/status  状态流转 open|done|broken
 
 可核查可擦除链（2026-11-29）：每条事实带 provenance/confidence/source_query；DELETE /
 DELETE all 记 append-only 擦除审计（删了什么/谁删的/何时/来源），导出可见摘要与明细。
@@ -72,6 +75,7 @@ _CATEGORY_META = {
     "preference": {"label": "偏好", "hint": "如「不爱吃香菜」"},
     "item": {"label": "物品位置", "hint": "如「药箱在客厅抽屉」"},
     "health": {"label": "健康", "hint": "如「爸爸对花粉过敏」"},
+    "commitment": {"label": "待办与承诺", "hint": "如「答应周末带女儿去公园」；不进对话召回，仅在待办清单可见"},
     "other": {"label": "其他", "hint": "其他家庭事实"},
 }
 
@@ -432,6 +436,97 @@ async def handle_approve_correction(request):
     }))
 
 
+# ── 未兑现承诺 / 待办状态层（12-08，零 token、不进召回） ──────────────
+async def handle_open_loops_list(request):
+    """GET /api/v1/family-knowledge/{device_id}/open-loops —— 列出待办与承诺。"""
+    err, did = _resolve(request, request.match_info["device_id"])
+    if err:
+        return err
+    store, e = _store_or_err()
+    if e:
+        return e
+    _inc_api("OPEN_LOOPS", did)
+    status = (request.query.get("status") or "").strip()
+    loops = store.list_open_loops(did, status)
+    summary = {
+        "open": sum(1 for f in loops if f.get("open_loop", {}).get("status") == "open"),
+        "done": sum(1 for f in loops if f.get("open_loop", {}).get("status") == "done"),
+        "broken": sum(1 for f in loops if f.get("open_loop", {}).get("status") == "broken"),
+    }
+    return _add_cors(request, _ok({
+        "device_id": did, "open_loops": loops, "summary": summary,
+    }))
+
+
+async def handle_open_loops_add(request):
+    """POST /api/v1/family-knowledge/{device_id}/open-loops —— 登记一条承诺/待办。"""
+    err, did = _resolve(request, request.match_info["device_id"])
+    if err:
+        return err
+    store, e = _store_or_err()
+    if e:
+        return e
+    if not store.enabled:
+        return _err(503, "FamilyRAG 未启用")
+    try:
+        body = await request.json()
+    except Exception:
+        return _err(400, "请求体须为 JSON")
+    if not isinstance(body, dict):
+        return _err(400, "请求体须为对象")
+    content = body.get("content")
+    if not isinstance(content, str) or len(content.strip()) < 2:
+        return _err(400, "content 须为至少 2 个字的字符串")
+    try:
+        fact = store.add_open_loop(
+            did, content.strip(),
+            object_name=str(body.get("object") or "")[:80],
+            due_at=body.get("due_at") or 0,
+            source_turn_id=str(body.get("source_turn_id") or "")[:128],
+            source_query=str(body.get("source_query") or "")[:200],
+        )
+    except Exception as ex:
+        logger.error(f"承诺登记失败 device={did}: {ex}")
+        return _err(500, "登记失败")
+    if fact is None:
+        return _err(500, "登记失败（embedding 异常）")
+    _inc_api("OPEN_LOOP_ADD", did)
+    return _add_cors(request, _ok({"device_id": did, "fact": fact}))
+
+
+async def handle_open_loops_update(request):
+    """POST .../open-loops/{fact_id}/status —— 承诺状态流转 done/broken/重开 open。"""
+    err, did = _resolve(request, request.match_info["device_id"])
+    if err:
+        return err
+    store, e = _store_or_err()
+    if e:
+        return e
+    if not store.enabled:
+        return _err(503, "FamilyRAG 未启用")
+    try:
+        body = await request.json()
+    except Exception:
+        return _err(400, "请求体须为 JSON")
+    if not isinstance(body, dict):
+        return _err(400, "请求体须为对象")
+    status = body.get("status")
+    if status not in ("open", "done", "broken"):
+        return _err(400, "status 须为 open|done|broken")
+    fact_id = request.match_info.get("fact_id", "").strip()
+    if not fact_id:
+        return _err(400, "fact_id 必填")
+    try:
+        fact = store.update_open_loop(did, fact_id, status)
+    except Exception as ex:
+        logger.error(f"承诺状态更新失败 device={did}: {ex}")
+        return _err(500, "更新失败")
+    if fact is None:
+        return _err(404, "该承诺不存在或非承诺条目")
+    _inc_api("OPEN_LOOP_UPDATE", did)
+    return _add_cors(request, _ok({"device_id": did, "fact": fact}))
+
+
 async def handle_export(request):
     """GET /api/v1/family-knowledge/{device_id}/export —— 导出可读家庭记忆。
 
@@ -470,6 +565,8 @@ async def handle_export(request):
         "relationship": _relationship_status(did),
         # 记忆状态层：历史/隐藏/stale 计数（用户有权知道自己记了什么、哪些被更正）
         "memory_state": _memory_state_summary(did, store),
+        # 未兑现承诺/待办（12-08）：用户可见可勾选完成；永不进对话召回
+        "open_loops": store.list_open_loops(did),
     }))
 
 
@@ -488,6 +585,9 @@ def register(app):
     app.router.add_post("/api/v1/family-knowledge/{device_id}/resolve", handle_resolve)
     app.router.add_get("/api/v1/family-knowledge/{device_id}/corrections", handle_list_pending_corrections)
     app.router.add_post("/api/v1/family-knowledge/{device_id}/corrections/approve", handle_approve_correction)
+    app.router.add_get("/api/v1/family-knowledge/{device_id}/open-loops", handle_open_loops_list)
+    app.router.add_post("/api/v1/family-knowledge/{device_id}/open-loops", handle_open_loops_add)
+    app.router.add_post("/api/v1/family-knowledge/{device_id}/open-loops/{fact_id}/status", handle_open_loops_update)
     app.router.add_get("/api/v1/family-knowledge/{device_id}/export", handle_export)
     app.router.add_options("/api/v1/family-knowledge/{device_id}", handle_options)
     app.router.add_options("/api/v1/family-knowledge/{device_id}/all", handle_options)

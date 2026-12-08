@@ -43,8 +43,12 @@ _CATEGORIES = {
     "preference",
     "item",
     "health",
+    "commitment",  # 未兑现承诺/待办状态层（12-08）：active=False 隔离，不进召回
     "other",
 }
+
+# 承诺状态机：open（待办）→ done（已完成）/ broken（食言）；可回退重开。
+_OPEN_LOOP_STATUSES = ("open", "done", "broken")
 
 _EXTRACT_PROMPT = """你是一个家庭信息抽取器。请从下面的"用户提问"和"AI回答"中，抽取出关于这个家庭的客观事实（成员、宠物、习惯、日程、偏好、物品位置、健康状况等）。
 只输出一个 JSON 数组，每个元素为 {{"content":"事实陈述","category":"类别","tags":["关键词"]}}。
@@ -332,6 +336,12 @@ class FamilyRAG:
             # 与 provenance 一样只加元数据，不参与召回排序（零行为变化）。
             "source_turn_id": f.get("source_turn_id", ""),
             "revision": int(f.get("revision") or 0),
+            # 未兑现承诺/待办状态层（12-08）：仅承诺条目带此字段，状态层可见、永不召回。
+            "open_loop": (
+                {k: v for k, v in f.get("open_loop", {}).items()
+                 if k in ("object", "due_at", "status", "created_at", "closed_at")}
+                if isinstance(f.get("open_loop"), dict) else {}
+            ),
             # 记忆可信层：明说 vs 抽取的来源与可信度（旧事实无此字段时回落 explicit/1.0）
             "provenance": f.get("provenance", "explicit"),
             "confidence": f.get("confidence", 1.0),
@@ -1088,6 +1098,133 @@ class FamilyRAG:
             return True
         except Exception:
             return False
+
+    # ---- 未兑现承诺 / 待办状态层（12-08，零 token、不进召回） ----
+    def add_open_loop(self, device_id, content, object_name="", due_at=0,
+                      source_turn_id="", source_query=""):
+        """登记一条"答应过要做的事"（承诺/待办），**永不进对客召回**。
+
+        设计红线：
+          - category=commitment + active=False → retrieve() 的 active 门天然隔离，
+            memory_state.classify_active 归 hidden（永不召回），不改 retrieve 一字；
+          - 只加元数据，不调 LLM（零 token）；对象/到期时相为纯字段；
+          - 与 pending_correction 一样保留物理数据，可完成/食言/重开，绝不静默删除。
+        返回 _clean_fact 条目或 None（失败/内容过短/embedding 异常）。
+        """
+        did = normalize_device_id(device_id)
+        if not self.enabled:
+            return None
+        content = (content or "").strip()
+        if len(content) < 2:
+            return None
+        fid = "loop_" + hashlib.sha1(content.encode("utf-8")).hexdigest()[:16]
+        try:
+            vec = self.embedding.embed([content])[0]
+        except Exception:
+            return None
+        if not vec or all(float(x) == 0.0 for x in vec):
+            return None
+        now = int(time.time())
+        try:
+            due = int(due_at or 0)
+        except (TypeError, ValueError):
+            due = 0
+        try:
+            with self._io_lock:
+                data = self._get_mem(did)
+                facts = data.setdefault("facts", [])
+                existing = next((f for f in facts if f.get("id") == fid), None)
+                if existing:
+                    # 同内容重复登记：只刷新到期时相（若给新值），不重开已完成状态。
+                    loop = existing.setdefault("open_loop", {})
+                    if due:
+                        loop["due_at"] = due
+                    existing["ts"] = now
+                    fact = existing
+                else:
+                    fact = {
+                        "id": fid,
+                        "content": content,
+                        "category": "commitment",
+                        "tags": ["待办"],
+                        "vec": vec,
+                        "emb_type": self._emb_type,
+                        "ts": now,
+                        "weight": 1.0,
+                        "active": False,              # 关键：不进召回
+                        "provenance": "explicit",
+                        "confidence": 1.0,
+                        "revision": 1,
+                        "open_loop": {
+                            "object": str(object_name or "")[:80],
+                            "due_at": due,
+                            "status": "open",
+                            "created_at": now,
+                            "closed_at": 0,
+                        },
+                    }
+                    if source_turn_id:
+                        fact["source_turn_id"] = str(source_turn_id)[:128]
+                    if source_query:
+                        fact["source_query"] = str(source_query)[:200]
+                    facts.append(fact)
+                snapshot = copy.deepcopy(data)
+            self._save(did, snapshot)
+            return self._clean_fact(fact)
+        except Exception as e:
+            logger.bind(tag=TAG).warning(f"承诺登记失败: {e}")
+            return None
+
+    def list_open_loops(self, device_id, status=""):
+        """列出该设备承诺/待办（按状态筛选），按创建时间倒序。异常返回 []。零 token。"""
+        try:
+            did = normalize_device_id(device_id)
+            facts = self.list_facts(did)
+            out = [f for f in facts if f.get("category") == "commitment"
+                   and isinstance(f.get("open_loop"), dict)]
+            if status:
+                out = [f for f in out if f.get("open_loop", {}).get("status") == status]
+            out.sort(key=lambda x: x.get("open_loop", {}).get("created_at", x.get("ts", 0)),
+                     reverse=True)
+            return out
+        except Exception:
+            return []
+
+    def update_open_loop(self, device_id, fact_id, status):
+        """承诺状态流转 open→done/broken/重开 open（零 token，绝不删除数据）。
+
+        仅认 category=commitment 且带 open_loop 的条目；非法 status 拒绝。
+        返回更新后的 _clean_fact 或 None。done/broken 记 closed_at；重开清空 closed_at。
+        """
+        if str(status or "") not in _OPEN_LOOP_STATUSES:
+            return None
+        did = normalize_device_id(device_id)
+        try:
+            now = int(time.time())
+            with self._io_lock:
+                data = self._get_mem(did)
+                facts = data.get("facts", [])
+                target = next((f for f in facts
+                               if f.get("id") == fact_id
+                               and f.get("category") == "commitment"
+                               and isinstance(f.get("open_loop"), dict)), None)
+                if target is None:
+                    return None
+                loop = target["open_loop"]
+                loop["status"] = str(status)
+                loop["closed_at"] = now if status in ("done", "broken") else 0
+                # 显式保持 active=False：状态流转绝不把承诺放回召回通道
+                target["active"] = False
+                try:
+                    target["revision"] = int(target.get("revision") or 0) + 1
+                except (TypeError, ValueError):
+                    target["revision"] = 1
+                snapshot = copy.deepcopy(data)
+            self._save(did, snapshot)
+            return self._clean_fact(target)
+        except Exception as e:
+            logger.bind(tag=TAG).warning(f"承诺状态更新失败: {e}")
+            return None
 
     def memory_state_snapshot(self, device_id):
         """只读体检：当前/历史/隐藏/stale/边计数（供 self-evolution health）。"""
