@@ -275,6 +275,19 @@ def build_snapshot(device_id, config=None):
         for _k in ("memory_current", "memory_former", "memory_hidden",
                    "memory_stale", "memory_edges"):
             counts.setdefault(_k, 0)
+    # 未兑现承诺/待办状态层（12-08）：状态样本可观测（只记不挡，0 流量期不改行为）。
+    try:
+        from fuguoai_core.utils import open_loop_events as _ole
+        _ols = _ole.snapshot(device_id)
+        counts["open_loop_transitions"] = int(_ols.get("transitions", 0))
+        counts["open_loop_open"] = int(_ols.get("open", 0))
+        counts["open_loop_done"] = int(_ols.get("done", 0))
+        counts["open_loop_broken"] = int(_ols.get("broken", 0))
+        counts["open_loop_overdue"] = int(_ols.get("overdue", 0))
+    except Exception:
+        for _k in ("open_loop_transitions", "open_loop_open", "open_loop_done",
+                   "open_loop_broken", "open_loop_overdue"):
+            counts.setdefault(_k, 0)
     # 方向A-D（进化安全护栏/事后回验/回归门禁/能力侵蚀）：只读快照，异常吞。
     try:
         from fuguoai_core.utils import evolution_guard as _eg, posthoc_verification as _pv
@@ -316,6 +329,11 @@ def build_snapshot(device_id, config=None):
          "verdict": "intentionally_off" if not timing_on else _verdict(timing_on, l5["timing_total"])},
         {"name": "擦除可核查链", "on": True, "count": l5["erasure_events"],
          "verdict": _verdict(True, l5["erasure_events"])},
+        # 承诺状态样本（12-08）：常开只记不挡，攒真实流转数据为追问时机进化备料。
+        # 0 流量期 verdict=armed_empty 是正确的（管道通、样本未攒够），不驱动行为。
+        {"name": "承诺状态样本", "on": True, "count": counts.get("open_loop_transitions", 0),
+         "verdict": _verdict(True, counts.get("open_loop_transitions", 0)),
+         "hint": "只记不挡；攒够 10-20 条真实流转样本才评估追问时机进化，当前绝不驱动主动/召回"},
         {"name": "可信执行环", "on": bool(sandbox_on), "count": counts.get("execution_overrides", 0),
          "verdict": "intentionally_off" if not sandbox_on
          else _verdict(True, counts.get("execution_overrides", 0))},

@@ -570,6 +570,9 @@ FamilyRAG:
   #   ③ 关系终止软挂起 / 待核纠错 / 未兑现承诺(commitment, 12-08) → 永不召回（合规）。
   # 未兑现承诺/待办（12-08）：add_open_loop 登记 category=commitment + active=False + open_loop
   # 状态字段（对象/到期/状态/完成时间），只进 export 与 /open-loops 管理端点，不改 retrieve。
+  # 进化样本（12-08）：每次状态流转记一条 open_loop_events 事件（只记哈希/状态/逾期，
+  # 不记承诺原文、零 token、append-only、fail-soft），进体检 counts 与「承诺状态样本」能力卡；
+  # 0 真实流量期只攒样本不改行为——不驱动主动追问/时机门/召回（攒够 10-20 条真实样本再评估）。
   # 原 retrieve()/render() 仍只注入 active=True，零行为变化；沿边展开只进管理 API/导出/体检。
   # 记忆可信层（11月范式·卡位C）：每条事实打 provenance（explicit 用户明说 / inferred 模型抽取）+ confidence。
   # 只加元数据、不改召回排序（零行为变化），管理页/导出可区分"明说事实"与"推断结论"。

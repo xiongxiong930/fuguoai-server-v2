@@ -1170,6 +1170,13 @@ class FamilyRAG:
                     facts.append(fact)
                 snapshot = copy.deepcopy(data)
             self._save(did, snapshot)
+            # 进化样本：登记即记一条 open 事件（fail-soft，绝不影响登记主流程）。
+            # 只记哈希/状态/到期，不记承诺原文；攒够真实样本才评估追问时机进化。
+            try:
+                from fuguoai_core.utils.open_loop_events import record_transition
+                record_transition(did, fid, content, "open", due, now)
+            except Exception:
+                pass
             return self._clean_fact(fact)
         except Exception as e:
             logger.bind(tag=TAG).warning(f"承诺登记失败: {e}")
@@ -1221,6 +1228,16 @@ class FamilyRAG:
                     target["revision"] = 1
                 snapshot = copy.deepcopy(data)
             self._save(did, snapshot)
+            # 进化样本：每次状态流转记一条事件（fail-soft）。攒真实流转数据，
+            # 为将来"承诺到期该不该追问"的时机进化备料；本版绝不驱动主动触发。
+            try:
+                from fuguoai_core.utils.open_loop_events import record_transition
+                record_transition(
+                    did, fact_id, str(target.get("content", "")), str(status),
+                    int(loop.get("due_at") or 0), int(loop.get("created_at") or 0),
+                )
+            except Exception:
+                pass
             return self._clean_fact(target)
         except Exception as e:
             logger.bind(tag=TAG).warning(f"承诺状态更新失败: {e}")
