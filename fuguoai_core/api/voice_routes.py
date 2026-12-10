@@ -28,17 +28,12 @@ from fuguoai_core.utils.agent_config_store import get_agent_config_store
 TAG = "voice_routes"
 logger = logging.getLogger(TAG)
 
-# 阿里云音色白名单（实测 2026-12-09 有效；longhuohuo_v3 无权限不列）。
-# 与 tts_audition_routes 的 _VOICES 保持一致；此处独立定义避免生产依赖试听端点。
-_ALIYUN_VOICES = {
-    "longanhuan_v3": "欢欢·活泼女声",
-    "longanqin_v3": "琴琴·温柔女声",
-    "longlaoyi_v3": "老姨·慈祥女声",
-    "longanwen_v3": "文文·知性女声",
-    "longanyang": "洋洋·阳光男声",
-    "longhuhu_v3": "虎虎·女童声",
-}
-_PROVIDER = "AliyunTTS"
+# 阿里云音色白名单：唯一真源在 utils/aliyun_voices.py（2026-12-10 实测 25 个）。
+# 这里保留别名仅为兼容既有引用；无权限的 longhuohuo_v3 / longchuanshu_v3 不列。
+try:
+    from fuguoai_core.utils.aliyun_voices import VOICES as _ALIYUN_VOICES
+except Exception:  # noqa: BLE001
+    _ALIYUN_VOICES = {"longanqin_v3": "琴琴·温柔女声"}
 _DEFAULT_VOICE = "longanqin_v3"
 
 

@@ -42,9 +42,13 @@ def test_resolver():
     assert t.effective_provider(TRUTH, "AliyunTTS") == "AliyunTTS"
     # 非 router selected_module
     assert t.effective_provider({"selected_module": {"TTS": "TencentTTS"}}) == "TencentTTS"
-    # voices 6 项
+    # 2026-12-10 实测 25 个可用音色（含 6 个方言），2 个套件专属无权限
     vs = dict(t.provider_voices(p, TRUTH))
-    assert len(vs) == 6 and "longanhuan_v3" in vs, vs
+    assert len(vs) >= 23 and "longanhuan_v3" in vs, vs
+    for dialect in ("longjiaxin_v3", "longlaotie_v3", "longshange_v3", "longanmin_v3"):
+        assert dialect in vs, dialect
+    for blocked in ("longhuohuo_v3", "longchuanshu_v3"):
+        assert blocked not in vs, blocked
     # 显式 voices 优先
     cfg2 = {"TTS": {"AliyunTTS": {"voice": "x", "voices": [{"id": "a", "label": "A"}]}}}
     assert t.provider_voices("AliyunTTS", cfg2) == [("a", "A")]
@@ -102,7 +106,7 @@ def test_options_handler_truth():
         body = json.loads(resp.body)
         assert body["provider"] == "AliyunTTS", body
         assert body["default"] == "longanqin_v3", body
-        assert len(body["voices"]) == 6, body
+        assert len(body["voices"]) >= 23, body
         assert body["source"] == "runtime_config", body
         print("PASS handle_get_options truth:", body["provider"], body["default"], len(body["voices"]))
     finally:

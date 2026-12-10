@@ -29,18 +29,14 @@ _BACKEND_TO_KEY = {
     "cosyvoice": "CosyVoice",
 }
 
-# 已知可用音色（实测 2026-12-09 阿里云；腾讯/Edge 从小程序 validators.js 搬运，
-# 与腾讯云官方「实时语音合成音色列表」2026-11-04 一致）。仅在配置段未声明
-# 可选列表时作兜底。
+# 已知可用音色：阿里云唯一真源在 aliyun_voices（2026-12-10 实测 25 个，含 6 个方言）；
+# 腾讯/Edge 从小程序 validators.js 搬运。仅在配置段未声明可选列表时作兜底。
+try:
+    from fuguoai_core.utils.aliyun_voices import VOICES as _ALIYUN_VOICE_TABLE
+except Exception:  # noqa: BLE001
+    _ALIYUN_VOICE_TABLE = {}
 _KNOWN_VOICES = {
-    "AliyunTTS": {
-        "longanhuan_v3": "欢欢·活泼女声",
-        "longanqin_v3": "琴琴·温柔女声",
-        "longlaoyi_v3": "老姨·慈祥女声",
-        "longanwen_v3": "文文·知性女声",
-        "longanyang": "洋洋·阳光男声",
-        "longhuhu_v3": "虎虎·女童声",
-    },
+    "AliyunTTS": dict(_ALIYUN_VOICE_TABLE),
     "TencentTTS": {
         "402001": "云小团（女·温柔甜美）★推荐",
         "402000": "云晓芙（女·聊天）",
