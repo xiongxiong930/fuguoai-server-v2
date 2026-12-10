@@ -232,7 +232,20 @@ class WebSocketServer:
         # 先认证，后建连
         try:
             await self._handle_auth(websocket)
-        except AuthenticationError:
+        except AuthenticationError as e:
+            # 观测缺口补齐：此前拒绝路径只 send("认证失败")+close()，无任何日志，
+            # 导致"设备一直被拒"时后端日志一片空白、无法定位。这里记录 device-id
+            # 原始值、是否有 token、客户端 IP 和具体原因（不含 token 本身）。
+            try:
+                _h = _safe_headers(websocket.request.headers)
+                self.logger.bind(tag=TAG).warning(
+                    f"WS鉴权拒绝: device_id={_h.get('device-id')!r} "
+                    f"client_id={_h.get('client-id')!r} role={_h.get('x-role')!r} "
+                    f"has_token={bool(_h.get('authorization'))} "
+                    f"ip={websocket.remote_address} reason={e}"
+                )
+            except Exception:
+                pass
             await websocket.send(_AUTH_REJECT_NOTICE)
             await websocket.close()
             return
@@ -402,6 +415,15 @@ class WebSocketServer:
             # v3.0 双认：缺 header device-id / token 时放行到连接层，由 AuthTextMessageHandler
             # 用 JSON auth 消息补全校验，不在此处拒绝（固件可零头连接）。
             if not device_id or not token:
+                # 精准堵漏：未绑定/未知设备允许匿名连入（固件配网引导流程需要），
+                # 但库中已 active（已绑定）的设备缺 token 说明是冒充 → 拒绝。
+                # 直接查库 status 不走 60s 缓存，避免刚绑定的设备在缓存窗口内被误拒/误放。
+                if device_id:
+                    from fuguoai_core.device_access import DeviceBindingStore
+                    if _device_is_active(normalize_device_id(device_id)):
+                        raise AuthenticationError(
+                            "Bound device requires token (anonymous impersonation blocked)"
+                        )
                 return
             from fuguoai_core.device_access import DeviceBindingStore
 
@@ -412,3 +434,24 @@ class WebSocketServer:
             ):
                 return
             raise AuthenticationError("Invalid or unbound device token")
+
+
+def _device_is_active(device_id: str) -> bool:
+    """只读查库判断设备是否已绑定（status=active），不经过 DeviceBindingStore 的 60s 缓存。
+
+    抽成模块级纯函数便于单测注入。查库失败时返回 False（放行），
+    与既有 fail-open 鉴权降级策略一致，避免 DB 抖动误杀所有连接。
+    """
+    if not device_id:
+        return False
+    from fuguoai_core.device_access import DeviceBindingStore
+
+    try:
+        store = DeviceBindingStore()
+        with store._connect() as conn:
+            row = conn.execute(
+                "SELECT status FROM device_binding WHERE device_id=?", (device_id,)
+            ).fetchone()
+        return bool(row and row[0] == "active")
+    except Exception:
+        return False
