@@ -59,17 +59,23 @@ def test_resolver():
 
 
 def test_multi_provider_catalog():
-    """多服务商并行：可出声的三家都列出，方言后端/克隆后端不列。"""
+    """多服务商并行：阿里云+腾讯列出；Edge 云服务器 403 默认不列，显式开启才列。"""
     cats = t.selectable_providers(TRUTH)
     ids = [c["id"] for c in cats]
-    assert ids == ["AliyunTTS", "TencentTTS", "EdgeTTS"], ids
+    assert ids == ["AliyunTTS", "TencentTTS"], ids
     by_id = {c["id"]: c for c in cats}
     assert by_id["AliyunTTS"]["default_voice"] == "longanqin_v3"
     assert by_id["TencentTTS"]["default_voice"] == "402001"
-    assert by_id["EdgeTTS"]["default_voice"] == "zh-CN-XiaoxiaoNeural"
-    # 腾讯/Edge 音色白名单已搬运到后端，不再只有当前一个 voice
+    # 显式开启 Edge：配置段加 edge_selector_enabled: true
+    with_edge = dict(TRUTH)
+    with_edge["TTS"] = dict(TRUTH["TTS"])
+    with_edge["TTS"]["EdgeTTS"] = dict(TRUTH["TTS"]["EdgeTTS"], edge_selector_enabled=True)
+    with_edge_cats = t.selectable_providers(with_edge)
+    edge_entry = [c for c in with_edge_cats if c["id"] == "EdgeTTS"][0]
+    assert edge_entry["default_voice"] == "zh-CN-XiaoxiaoNeural"
+    assert len(edge_entry["voices"]) == 6, len(edge_entry["voices"])
+    # 腾讯音色白名单已搬运到后端，不再只有当前一个 voice
     assert len(by_id["TencentTTS"]["voices"]) >= 30, len(by_id["TencentTTS"]["voices"])
-    assert len(by_id["EdgeTTS"]["voices"]) == 6, len(by_id["EdgeTTS"]["voices"])
     assert "CosyVoice" not in ids and "FlowTTS" not in ids
     # 没配的服务商不列
     assert [c["id"] for c in t.selectable_providers({"TTS": {"TencentTTS": {}}})] == ["TencentTTS"]

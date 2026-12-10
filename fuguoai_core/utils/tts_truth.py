@@ -226,6 +226,12 @@ def selectable_providers(config: dict = None):
         section = tts.get(key)
         if not isinstance(section, dict):
             continue
+        # EdgeTTS 默认不列入小程序下拉：微软 speech.platform.bing.com 对云服务器 IP
+        # 返回 403（2026-12-10 实测 159/canary 均失败，本地家用宽带可用）。
+        # 列出来会诱导用户选一个必然静音的服务商。如需开放（例如换了出口 IP），
+        # 在配置段显式 edge_selector_enabled: true。
+        if key == "EdgeTTS" and not section.get("edge_selector_enabled"):
+            continue
         voices = provider_voices(key, cfg)  # [(id,label)]
         voice_ids = [v[0] for v in voices]
         default = section.get("voice")
