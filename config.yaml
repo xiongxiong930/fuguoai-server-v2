@@ -223,6 +223,16 @@ voiceprint:
   # 1:N 采信阈值：Score 为 0~100（官方建议 70 分以上为同一人）。
   # 家庭场景可调低（如 60）以更宽容；越低越易误识。
   similarity_threshold: 70
+  # ── 多用户/多家庭隔离（商用必需，默认关以兼容存量单 group）──
+  # 开启后按 user_id 派生独立腾讯云 GroupId（<base>_u<sha1(user)[:12]>），
+  # 各用户注册/识别/列表/删除只在自己 group 内，云端 1:N 不跨用户串味。
+  # 设备侧由 device_binding 的 device_id→user_id 查归属；小程序侧用 JWT user_id。
+  # 注意：开启后存量成员仍在默认 group（不会自动迁移），需各用户重新录入声纹。
+  multi_tenant:
+    enabled: false
+  # 1:N 最小候选数：低于此数跳过识别。默认 2 = 单成员组不识别（唯一候选必被返回，
+  # 会把任意说话人认成该成员，曾在 159 导致"开口叫爸爸"）；设 1 = 恢复旧行为。
+  min_speakers_for_identify: 2
   # 腾讯云账号额度耗尽（FailedOperation.UserHasNoFreeAmount）后的本地熔断秒数。
   # 首次错误保留 ERROR 可观测，冷却期内跳过声纹 API（返回 None，不影响主对话）；
   # 到点自动放行一次，仍失败则重新熔断。0 = 关闭熔断（恢复旧行为）。
@@ -317,6 +327,7 @@ Intent:
     # 下面是加载查天气、角色切换、加载查新闻的插件示例
     functions:
       - change_role
+      - change_voice                # 语音切音色/方言（说"换成四川话"即切，永久生效）
       - web_search                  # 联网搜索
       # - search_from_ragflow
       # - get_news_from_chinanews
@@ -467,6 +478,19 @@ TTS:
     # format: wav  # 音频格式：pcm、wav、mp3
     # volume: 0  # 音量：-10到10
     # speech_rate: 0  # 语速：-2到6
+  # ── AliyunTTS（阿里云百炼 CosyVoice，SSE 流式 PCM）──
+  # 全局默认切换：把 selected_module.TTS 设为 router、router.default 设为 aliyun；
+  # 或设备级 overlay 设 tts_provider=AliyunTTS + voice=<阿里云音色名>。
+  # 密钥不写此处：优先 env FUGUOAI_ALIYUN_TTS_KEY / FUGUOAI_ALIYUN_TTS_WORKSPACE，
+  # 否则读 data/.audition_secret.json（部署从 sellbot .env 生成，600，不进 git）。
+  # 可用音色（实测 2026-12-09）：longanhuan_v3/longanqin_v3/longlaoyi_v3/
+  #   longanwen_v3/longanyang/longhuhu_v3。longhuohuo_v3 无权限。
+  AliyunTTS:
+    type: aliyun
+    model: cosyvoice-v3-flash
+    voice: longanqin_v3        # 琴琴·温柔女声（邻里长辈）；设备级可覆盖
+    sample_rate: 24000
+    format: pcm
   # ── FlowTTS（腾讯云对话式 TTS，候选 provider，默认不启用）──
   # 超低延迟、拟人度高、支持声音克隆音色；WebSocket 双向流式协议。
   # 启用步骤：1) TRTC 控制台建应用拿 SdkAppId；2) voice 填克隆出的 VoiceId
@@ -551,6 +575,11 @@ BrandKB:
   top_k: 3
   min_score: 0.0
   rel_gap: 0.0
+  # 租户解析（2026-12-09）：默认 default，与既有行为一致；甲方实例在 data/.config.yaml
+  # 配 device_tenant_map 把设备 id 指到自己的租户（如 hepingli），知识条目才进该设备对话。
+  tenant_id: default
+  device_tenant_map: {}     # {"device-id": "hepingli"}，未命中走 tenant_id
+  tool_triggers: []         # 追加到 search_brand_kb 门控的词；非 default 租户名自动并入
   embedding:
     type: local-st          # 与 FamilyRAG 同款本地 bge-small-zh-v1.5 语义向量（离线隐私）
 
@@ -761,6 +790,17 @@ Compliance:
   physical_mute_enforced: false   # 物理静音配合：合规要求硬件静音键可用
   encrypt_at_rest: false          # 数据加密标记总开关：敏感字段落库加密
   secret: ""                      # 字段加密密钥（或环境变量 FUGUOAI_COMPLIANCE_SECRET）
+  cert_secret: ""                 # 删除证明 HMAC 密钥（或 FUGUOAI_DELETION_CERT_SECRET）；空=证书无签名，不伪造可信度
+  content_safety:                 # 合同7.2/附件一/附件三：内容安全 + AI生成内容标识（默认关，零token，纯规则）
+    enabled: false                # 本模块总开关；仍受上级 Compliance.enabled 门控
+    input_filter_enabled: true    # 输入侧敏感/违法内容拦截（命中替换为拒答话术 + 审计）
+    output_filter_enabled: true   # 输出侧敏感/违法内容拦截（命中替换为拒答话术 + 审计）
+    ai_label_enabled: false       # AI 生成内容显式标识：整轮首句前置 ai_label_text
+    ai_label_text: "以上内容由AI生成。"   # 显式标识文案（按合同/监管口径可改）
+    refusal_response: "抱歉，我无法回答这个问题，我们聊点别的吧。"  # 命中拦截时的替换话术
+    audit_category: "content"     # 审计分类（compliance.db audit_log.category）
+    block_keywords: []            # 违法违规/敏感关键词表，由部署方注入，不硬编码；空表=只审不拦
+    block_patterns: []            # 正则表（如手机号/身份证等），同上，空表=不按正则拦
 
 # ===== 自进化 2.0：安全护栏 / 事后回验 / 回归门禁 / 能力侵蚀（全部默认关，零 token）=====
 evolution_guard:

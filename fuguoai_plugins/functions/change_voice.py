@@ -1,0 +1,220 @@
+"""语音切音色工具（复果自有实现）。
+
+LLM 通过 ``change_voice`` 把设备 TTS 音色切换成用户口头指定的音色或方言，
+例如「换成四川话」「用东北话」「换个女声」「用琴琴」。
+
+实现要点（永久生效，与小程序共用同一份设备配置）：
+1. 中文说法 → voice id 映射，唯一真源在 utils/aliyun_voices.py 的白名单：
+   - 方言名（四川话/东北话/广东话/陕西话/山东话/湖南话/河南话/安徽话）
+     → `longanhuan_v3@方言`（合成时由 provider 解析出 input.instruction）
+   - 音色名（琴琴/欢欢/老铁/虎虎…）→ 对应 voice id
+   - 也接受直接传 voice id（大小写归一）
+2. 原地改 conn.tts.voice：base 的 TTS 工作线程下一轮合成即生效；
+   方言的 instruction 在合成时从 voice 解析，故热切自动生效，不重建实例。
+3. 持久化到 agent_config_store（device_binding 同一份 device_id），
+   重连后 overlay 会重新注入；小程序设备配置页也同步显示。
+
+安全边界：只放行白名单音色；未支持方言（如武汉话）明确拒绝并回话，
+绝不写入会导致 HTTP400 静音的 voice id。
+
+对外契约：工具名 change_voice、参数 schema、Action.RESPONSE 稳定。
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
+
+from fuguoai_config.logger import setup_logging
+from fuguoai_plugins.register import (
+    Action,
+    ActionResponse,
+    ToolType,
+    register_function,
+)
+
+if TYPE_CHECKING:
+    from fuguoai_core.connection import ConnectionHandler
+
+TAG = __name__
+logger = setup_logging()
+
+# 方言中文说法 → 白名单里的 voice id。
+# 只列实测可用的 8 种；武汉话等不支持方言不列，命中时明确拒绝。
+_DIALECT_TO_VOICE: Dict[str, str] = {
+    "四川话": "longanhuan_v3@四川话",
+    "东北话": "longanhuan_v3@东北话",
+    "广东话": "longanhuan_v3@广东话",
+    "粤语": "longanhuan_v3@广东话",
+    "陕西话": "longanhuan_v3@陕西话",
+    "山东话": "longanhuan_v3@山东话",
+    "湖南话": "longanhuan_v3@湖南话",
+    "河南话": "longanhuan_v3@河南话",
+    "安徽话": "longanhuan_v3@安徽话",
+}
+
+# 音色中文别名 → voice id。从 aliyun_voices 白名单的 label 首段自动生成，
+# 这里再补几个口语常见说法。
+_EXTRA_ALIASES: Dict[str, str] = {
+    "琴琴": "longanqin_v3",
+    "欢欢": "longanhuan_v3",
+    "老姨": "longlaoyi_v3",
+    "文文": "longanwen_v3",
+    "洋洋": "longanyang",
+    "虎虎": "longhuhu_v3",
+    "老铁": "longlaotie_v3",
+    "陕哥": "longshange_v3",
+    "普通话": "longanqin_v3",
+}
+
+# 明确不支持、容易被用户点名的方言 → 给用户一个解释性话术，而非静默失败
+_UNSUPPORTED_DIALECTS = ("武汉话", "湖北话", "天津话", "上海话", "南京话", "北京话")
+
+
+def _build_voice_catalog() -> Tuple[Dict[str, str], Dict[str, str]]:
+    """(低名 voice id → 展示名, 中文别名 → voice id)，从唯一真源构建。"""
+    try:
+        from fuguoai_core.utils.aliyun_voices import VOICES
+    except Exception:  # noqa: BLE001
+        return {}, {}
+    by_id: Dict[str, str] = {}
+    alias: Dict[str, str] = {}
+    for vid, label in VOICES.items():
+        base = vid.split("@", 1)[0]
+        by_id[base.lower()] = label
+        # label 形如「琴琴·温柔女声」/「欢欢·四川话」→ 取「·」前首段作别名
+        short = label.split("·", 1)[0].strip()
+        if short and short not in alias:
+            alias[short] = vid
+    alias.update(_EXTRA_ALIASES)
+    alias.update(_DIALECT_TO_VOICE)
+    return by_id, alias
+
+
+def resolve_voice(text: str) -> Tuple[str, str]:
+    """把中文说法解析为 (voice_id, 展示名)；无法解析返回 ("", 原因)。"""
+    raw = (text or "").strip()
+    if not raw:
+        return "", "没有听清想换成什么声音"
+
+    # 去掉常见口语前缀
+    normalized = raw
+    for prefix in ("换成", "切换成", "改成", "用", "换成用", "设置成", "换到", "说"):
+        if normalized.startswith(prefix) and len(normalized) > len(prefix):
+            normalized = normalized[len(prefix):].strip()
+            break
+    # 尾部的「说话/声音/音色/吧/哈」等语气词
+    for suffix in ("说话", "声音", "音色", "吧", "哈", "呀", "呢", "啊", "的话"):
+        if normalized.endswith(suffix) and len(normalized) > len(suffix):
+            normalized = normalized[:-len(suffix)].strip()
+            break
+
+    by_id, alias = _build_voice_catalog()
+    # voice id → 展示名（label 首段），用于回话
+    id_to_label: Dict[str, str] = {}
+    for vid, label in by_id.items():
+        id_to_label[vid] = label.split("·", 1)[0].strip() or label
+    # 别名仅作兜底（catalog 没覆盖到的），避免「普通话」覆盖「琴琴」
+    for alias_name, vid in _EXTRA_ALIASES.items():
+        id_to_label.setdefault(vid, alias_name)
+    for dialect, vid in _DIALECT_TO_VOICE.items():
+        id_to_label.setdefault(vid, dialect)
+
+    # 1) 直接传 voice id（含 @方言）
+    if normalized in by_id or normalized.split("@", 1)[0] in by_id:
+        vid = normalized
+        base = vid.split("@", 1)[0]
+        if "@" in vid:
+            label = alias.get(vid, "%s·%s" % (id_to_label.get(base, base), vid.split("@", 1)[1]))
+        else:
+            label = id_to_label.get(vid, by_id.get(base, base))
+        return vid, label
+
+    # 2) 中文别名 / 方言：用户说的名字本身就是最好的展示名
+    if normalized in alias:
+        vid = alias[normalized]
+        return vid, id_to_label.get(vid, normalized)
+
+    # 3) 不支持的方言：解释性拒绝，不静音
+    for d in _UNSUPPORTED_DIALECTS:
+        if d in normalized:
+            return "", "暂时没有%s，我可以换成四川话、东北话或广东话" % d
+
+    return "", "没有找到「%s」这个音色，可以说方言名或音色名" % raw
+
+
+change_voice_function_desc = {
+    "type": "function",
+    "function": {
+        "name": "change_voice",
+        "description": (
+            "当用户要求更换说话声音、音色或方言时调用，例如「换成四川话」「用东北话」"
+            "「换个女声」「用琴琴」。可选方言：四川话/东北话/广东话(粤语)/陕西话/"
+            "山东话/湖南话/河南话/安徽话；可选音色：琴琴/欢欢/老姨/文文/洋洋/虎虎/"
+            "老铁/陕哥。切换后永久生效，直到用户再次更换。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "voice_name": {
+                    "type": "string",
+                    "description": "用户说的音色或方言名称，如「四川话」「琴琴」「东北话」",
+                },
+            },
+            "required": ["voice_name"],
+        },
+    },
+}
+
+
+@register_function("change_voice", change_voice_function_desc, ToolType.SYSTEM_CTL)
+def change_voice(conn: "ConnectionHandler", voice_name: str = ""):
+    """按 LLM 指令切换设备音色：原地更新 + 持久化。"""
+    voice_id, label = resolve_voice(voice_name)
+    if not voice_id:
+        logger.bind(tag=TAG).info(f"音色切换被拒: input={voice_name!r} reason={label}")
+        return ActionResponse(
+            action=Action.RESPONSE, result="音色切换失败", response=label
+        )
+
+    device_id = getattr(conn, "device_id", "") or ""
+    # 1) 原地更新 TTS 实例：base 下一轮合成生效；方言 instruction 合成时解析。
+    changed = False
+    tts_inst = getattr(conn, "tts", None)
+    if tts_inst is not None and hasattr(tts_inst, "voice"):
+        old = getattr(tts_inst, "voice")
+        if str(old) != str(voice_id):
+            tts_inst.voice = voice_id
+            changed = True
+            logger.bind(tag=TAG).info(
+                f"音色热切: device={device_id} {old}→{voice_id}"
+            )
+
+    # 2) 持久化到设备配置：重连 overlay 重新注入，小程序同步显示。
+    #    音色本来就是目标值时跳过写库（避免无意义写入 + 误报"已切换"）。
+    persisted = False
+    if device_id and changed:
+        try:
+            from fuguoai_core.utils.agent_config_store import get_agent_config_store
+
+            row = get_agent_config_store().put_config(
+                device_id,
+                {"tts_provider": "AliyunTTS", "voice": voice_id},
+            )
+            persisted = bool(row)
+        except Exception as e:  # noqa: BLE001
+            logger.bind(tag=TAG).warning(
+                f"音色持久化失败（本次会话仍已切换）device={device_id}: {e}"
+            )
+
+    if not changed and not persisted:
+        return ActionResponse(
+            action=Action.RESPONSE,
+            result="音色未变化",
+            response="现在已经是%s了" % label,
+        )
+
+    return ActionResponse(
+        action=Action.RESPONSE,
+        result="音色已切换",
+        response="好的，我换成%s了" % label,
+    )
