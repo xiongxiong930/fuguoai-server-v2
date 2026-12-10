@@ -130,3 +130,33 @@ def test_change_voice_updates_router_backends(monkeypatch):
     assert router._fallback_tts.voice == "longanhuan_v3@四川话"
     assert saved["fields"]["voice"] == "longanhuan_v3@四川话"
     assert "四川话" in r.response
+
+
+def test_detect_explicit_voice_command_hit():
+    """明确的祈使切换命令应被识别（用户实测说过的说法全覆盖）。"""
+    cases = [
+        "换成四川话", "换安徽话。", "换山东话。", "换成河南话",
+        "用东北话", "切换成广东话吧", "换成琴琴", "用老铁说话",
+        "换成武汉话",  # 不支持方言也要短路，交给工具出解释性拒绝
+    ]
+    for q in cases:
+        got = cv.detect_voice_change_command(q)
+        assert got, (q, got)
+
+
+def test_detect_explicit_voice_command_no_false_positive():
+    """询问能力/裸音色名/长句/条件句不短路，避免误伤正常对话。"""
+    cases = [
+        "四川话",                    # 裸音色名，可能是回答别人问题
+        "你会说四川话吗",            # 询问能力
+        "你能换成什么方言",          # 询问可选范围
+        "有哪些音色可以换",
+        "刚才换成四川话的时候",      # 长句、回顾语境
+        "我觉得四川话挺好听的",      # 陈述观点，无命令动词
+        "四川话怎么说",              # 询问说法
+        "换个笑话讲讲",              # 命令动词但目标不是音色
+        "",
+    ]
+    for q in cases:
+        got = cv.detect_voice_change_command(q)
+        assert got is None, (q, got)

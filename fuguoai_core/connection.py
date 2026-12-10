@@ -1252,29 +1252,48 @@ class ConnectionHandler:
         return asr
 
     def _initialize_voiceprint(self):
-        """为当前连接初始化声纹识别（复用全局单例 provider）"""
+        """为当前连接初始化声纹识别（多租户开启时按设备归属取本用户 group provider）。"""
         try:
-            provider = get_voiceprint_provider(self.config)
+            from fuguoai_core.utils.voiceprint_provider import get_user_for_device
+            _uid = getattr(self, "user_id", "") or get_user_for_device(self.device_id)
+            provider = get_voiceprint_provider(self.config, user_id=_uid)
             if provider is not None and provider.enabled:
                 self.voiceprint_provider = provider
-                self.logger.bind(tag=TAG).debug("声纹识别功能已在连接时动态启用")
+                self.logger.bind(tag=TAG).debug(
+                    f"声纹识别功能已在连接时动态启用(group={provider.group_id})"
+                )
             else:
                 self.logger.bind(tag=TAG).debug("声纹识别功能未启用")
         except Exception as e:
             self.logger.bind(tag=TAG).warning(f"声纹识别初始化失败: {str(e)}")
 
     def _voiceprint_prompt_config(self) -> dict:
-        """为 system prompt 构造说话人信息：把注册表昵称拼成旧式 'id,name,description'
-        字符串，复用 dialogue._render_dynamic_part 既有解析。未启用/无登记时退化为原始配置块。"""
+        """为 system prompt 构造说话人信息：只注入**本轮声纹真命中**的那一名说话人。
+
+        修复"设备开口叫爸爸"（2026-12-09）：旧实现把注册表所有 speaker 昵称无条件
+        塞进 <speakers_info>，导致未识别/额度熔断时也把唯一登记的"爸爸"注入 system，
+        LLM 误把当前用户当成"爸爸"称呼。现在以 conn.current_speaker 为准：
+          - ASR 层识别成功 → startToChat 写入命中姓名（经 {"speaker":...} 信封）；
+          - 未启用/无登记/熔断未命中/低于阈值"未知说话人" → current_speaker 为空 → 不注入。
+        跨轮隔离由 startToChat 每轮重置 current_speaker 保证，不引入新的连接状态。
+        """
         base = self.config.get("voiceprint", {}) or {}
         vp = self.voiceprint_provider
         if vp is None or not getattr(vp, "enabled", False):
             return base
+        # 本轮真命中的说话人姓名；空 / "未知说话人" 一律不注入
+        who = str(getattr(self, "current_speaker", "") or "").strip()
+        if not who or who == "未知说话人":
+            return base
         try:
-            speakers = [f"{s['voiceprint_id']},{s['name']}," for s in vp.speakers]
-            if speakers:
+            hit = [
+                f"{s['voiceprint_id']},{s['name']},"
+                for s in vp.speakers
+                if str(s.get("name", "")).strip() == who
+            ]
+            if hit:
                 enriched = dict(base)
-                enriched["speakers"] = speakers
+                enriched["speakers"] = hit
                 return enriched
         except Exception:
             pass
@@ -1673,6 +1692,15 @@ class ConnectionHandler:
         if not gate_cfg.get("enabled", True):
             return functions
         ctx = (context_text or "").lower()
+        # 品牌知识库租户触发词：默认空数组，零行为变更；甲方实例配置 tenant_id
+        # 或 device_tenant_map 后，租户名/自定义词自动并入 search_brand_kb 门控，
+        # 否则用户问「和平里」时工具会被裁掉，长尾知识永远检索不到。
+        bkb_extra = []
+        try:
+            from fuguoai_core.utils.brand_kb import resolve_tool_triggers
+            bkb_extra = resolve_tool_triggers(self.config, getattr(self, "device_id", ""))
+        except Exception:
+            bkb_extra = []
         used = set()
         try:
             for m in self.dialogue.dialogue:
@@ -1693,19 +1721,56 @@ class ConnectionHandler:
                     if name.startswith(_pfx):
                         kws = _pkws
                         break
-            if kws is None or name in used or any(k in ctx for k in kws):
+            _kws = (list(kws) + bkb_extra) if (name == "search_brand_kb" and bkb_extra) else kws
+            if _kws is None or name in used or any(k in ctx for k in _kws):
                 out.append(f)
         dropped = len(functions) - len(out)
         if dropped:
             self.logger.bind(tag=TAG).debug(f"工具门控裁剪 {dropped} 个(剩余 {len(out)}): {[f.get('function',{}).get('name') for f in functions if f not in out]}")
         return out
 
+    def _apply_output_safety(self, text):
+        """合同7.2/附件三：输出侧内容安全拦截 + AI 生成内容显式标识（整轮一次）。
+
+        默认关时原样返回、零行为变更；任何异常降级放行。只在 LLM 生成文本送 TTS
+        前调用，系统预设话术（错误兜底/离线兜底）不经过此处，不加 AI 标识。
+        """
+        if not text:
+            return text
+        try:
+            from fuguoai_core.utils.content_safety import apply_output_guard, get_content_safety
+            guard = get_content_safety(self.config)
+            # 实例标志 ↔ 纯函数 state 双向映射（整轮状态源仍在 connection 实例上）
+            state = {
+                "output_blocked": getattr(self, "_output_blocked", False),
+                "ai_label_done": getattr(self, "_ai_label_done", False),
+            }
+            out = apply_output_guard(guard, text, state, self.device_id or "")
+            self._output_blocked = state["output_blocked"]
+            self._ai_label_done = state["ai_label_done"]
+            return out
+        except Exception:
+            return text
+
     def chat(self, query, depth=0):
         # 保存当前任务的 sentence_id 到局部变量，避免被新任务覆盖
         current_sentence_id = None
+        # 合同7.2/附件一：输入侧内容安全命中后的拒答话术；None=未命中/未启用。
+        _cs_refusal = None
 
         if query is not None:
             self.logger.bind(tag=TAG).info(f"大模型收到用户消息: {query}")
+            # 命中违法违规/敏感内容 → 短路拒答（不进 LLM、违规原文不入库），审计落库。
+            # 默认关、零 token、fail-soft；不命中零行为变更。
+            try:
+                from fuguoai_core.utils.content_safety import get_content_safety
+                _safe_query, _cs_blocked = get_content_safety(self.config).sanitize_input(
+                    query, self.device_id or ""
+                )
+                if _cs_blocked:
+                    _cs_refusal = _safe_query
+            except Exception:
+                pass
 
         # 为最顶层时新建会话 ID 和发送 FIRST 请求
         if depth == 0:
@@ -1749,6 +1814,75 @@ class ConnectionHandler:
             self._first_audio_mark = time.monotonic()
             self._first_audio_recorded = False
             self._llm_first_token_recorded = False
+            # 合同输出侧合规：整轮复位 AI 标识/拦截标志（默认关时无副作用）
+            self._ai_label_done = False
+            self._output_blocked = False
+            # 合同7.2/附件一：输入命中即短路——播拒答话术 + LAST 收尾，不进 LLM。
+            # 对话历史只记拒答话术，违规原文不入库（换掉刚 put 的 user message）。
+            if _cs_refusal is not None:
+                try:
+                    if self.dialogue.dialogue and getattr(self.dialogue.dialogue[-1], "role", None) == "user":
+                        self.dialogue.dialogue[-1] = Message(role="user", content="[已拦截]")
+                    self.dialogue.put(Message(role="assistant", content=_cs_refusal))
+                    self.tts.tts_text_queue.put(
+                        TTSMessageDTO(
+                            sentence_id=current_sentence_id,
+                            sentence_type=SentenceType.MIDDLE,
+                            content_type=ContentType.TEXT,
+                            content_detail=_cs_refusal,
+                        )
+                    )
+                    self.tts.tts_text_queue.put(
+                        TTSMessageDTO(
+                            sentence_id=current_sentence_id,
+                            sentence_type=SentenceType.LAST,
+                            content_type=ContentType.ACTION,
+                        )
+                    )
+                except Exception:
+                    pass
+                return True
+
+            # 确定性音色切换短路：用户明确说「换成X话/X音色」时，不经 LLM 直接调
+            # change_voice 真切换并播报。根因：对话历史里前几轮「换方言→工具回
+            # 『好的我换成X了』」形成强示例，小模型会直接照抄这句纯文本，声称已切换
+            # 却不调工具，导致音色实际没变（声称状态≠真实状态）。切换是确定性动作，
+            # 不能依赖 LLM 是否愿意调工具，故在此短路。失败/异常一律降级回 LLM。
+            try:
+                from fuguoai_plugins.functions.change_voice import (
+                    detect_voice_change_command,
+                    change_voice as _do_change_voice,
+                )
+                _vc_name = detect_voice_change_command(query)
+                if _vc_name:
+                    _vc_resp = _do_change_voice(self, _vc_name)
+                    _vc_text = self._apply_output_safety(_vc_resp.response)
+                    if _vc_text:
+                        self.tts.store_tts_text(current_sentence_id, _vc_text)
+                        self.dialogue.put(Message(role="assistant", content=_vc_text))
+                        self.tts.tts_text_queue.put(
+                            TTSMessageDTO(
+                                sentence_id=current_sentence_id,
+                                sentence_type=SentenceType.MIDDLE,
+                                content_type=ContentType.TEXT,
+                                content_detail=_vc_text,
+                            )
+                        )
+                    self.logger.bind(tag=TAG).info(
+                        f"确定性音色切换短路: query={query!r} voice_name={_vc_name!r} reply={_vc_text!r}"
+                    )
+                    self.tts.tts_text_queue.put(
+                        TTSMessageDTO(
+                            sentence_id=current_sentence_id,
+                            sentence_type=SentenceType.LAST,
+                            content_type=ContentType.ACTION,
+                        )
+                    )
+                    return True
+            except Exception as _vc_err:
+                self.logger.bind(tag=TAG).warning(
+                    f"确定性音色切换短路异常，降级 LLM: {_vc_err}"
+                )
         else:
             current_sentence_id = self.sentence_id
 
@@ -1857,7 +1991,9 @@ class ConnectionHandler:
             try:
                 _bkb = getattr(self, "brand_kb", None)
                 if _bkb is not None:
-                    brand_block = _bkb.render_core()
+                    from fuguoai_core.utils.brand_kb import resolve_tenant_id
+                    _tid = resolve_tenant_id(self.config, getattr(self, "device_id", ""))
+                    brand_block = _bkb.render_core(tenant_id=_tid)
                     if brand_block:
                         memory_str = (
                             brand_block + "\n" + memory_str if memory_str else brand_block
@@ -1939,14 +2075,17 @@ class ConnectionHandler:
                                     new_part = self._clean_response_garbage(new_part)
                                     if new_part:
                                         tc["_da_sent"] = safe_end
-                                        self.tts.tts_text_queue.put(
-                                            TTSMessageDTO(
-                                                sentence_id=current_sentence_id,
-                                                sentence_type=SentenceType.MIDDLE,
-                                                content_type=ContentType.TEXT,
-                                                content_detail=new_part,
+                                        # 合同输出侧合规：内容安全拦截 + AI 标识（默认关，零行为变更）
+                                        new_part = self._apply_output_safety(new_part)
+                                        if new_part:
+                                            self.tts.tts_text_queue.put(
+                                                TTSMessageDTO(
+                                                    sentence_id=current_sentence_id,
+                                                    sentence_type=SentenceType.MIDDLE,
+                                                    content_type=ContentType.TEXT,
+                                                    content_detail=new_part,
+                                                )
                                             )
-                                        )
                 else:
                     content = response
 
@@ -1969,15 +2108,18 @@ class ConnectionHandler:
                                 f"LLM首token延迟: {_now - _ftm:.3f}s{_llm_timing_text(_now)}"
                             )
                     if not tool_call_flag:
-                        response_message.append(content)
-                        self.tts.tts_text_queue.put(
-                            TTSMessageDTO(
-                                sentence_id=current_sentence_id,
-                                sentence_type=SentenceType.MIDDLE,
-                                content_type=ContentType.TEXT,
-                                content_detail=content,
+                        # 合同输出侧合规：内容安全拦截 + AI 标识（默认关，零行为变更）
+                        _out_content = self._apply_output_safety(content)
+                        response_message.append(_out_content)
+                        if _out_content:
+                            self.tts.tts_text_queue.put(
+                                TTSMessageDTO(
+                                    sentence_id=current_sentence_id,
+                                    sentence_type=SentenceType.MIDDLE,
+                                    content_type=ContentType.TEXT,
+                                    content_detail=_out_content,
+                                )
                             )
-                        )
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"LLM stream processing error: {e}")
             self.tts.tts_text_queue.put(
@@ -2044,14 +2186,17 @@ class ConnectionHandler:
                             if remaining:
                                 remaining = self._clean_response_garbage(remaining)
                                 if remaining:
-                                    self.tts.tts_text_queue.put(
-                                        TTSMessageDTO(
-                                            sentence_id=current_sentence_id,
-                                            sentence_type=SentenceType.MIDDLE,
-                                            content_type=ContentType.TEXT,
-                                            content_detail=remaining,
+                                    # 合同输出侧合规：内容安全拦截 + AI 标识（默认关，零行为变更）
+                                    remaining = self._apply_output_safety(remaining)
+                                    if remaining:
+                                        self.tts.tts_text_queue.put(
+                                            TTSMessageDTO(
+                                                sentence_id=current_sentence_id,
+                                                sentence_type=SentenceType.MIDDLE,
+                                                content_type=ContentType.TEXT,
+                                                content_detail=remaining,
+                                            )
                                         )
-                                    )
                             da_response = self._clean_response_garbage(da_response)
                             self.tts.store_tts_text(current_sentence_id, da_response)
                             self.dialogue.put(Message(role="assistant", content=da_response))

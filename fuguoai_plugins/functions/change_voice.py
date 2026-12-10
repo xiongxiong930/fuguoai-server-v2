@@ -22,6 +22,8 @@ LLM 通过 ``change_voice`` 把设备 TTS 音色切换成用户口头指定的�
 
 from __future__ import annotations
 
+import re
+
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 from fuguoai_config.logger import setup_logging
@@ -140,6 +142,44 @@ def resolve_voice(text: str) -> Tuple[str, str]:
             return "", "暂时没有%s，我可以换成四川话、东北话或广东话" % d
 
     return "", "没有找到「%s」这个音色，可以说方言名或音色名" % raw
+
+
+# 明确的口头切音色祈使句前缀。只认带命令动词的说法，裸音色名（如「四川话」）
+# 不短路——那更可能是回答别人的问题，交给 LLM 判断。
+_VOICE_CMD_PREFIXES = (
+    "换成用", "切换成用", "切换到", "切换成", "切换为", "换成", "换用", "改成",
+    "改为", "换到", "变声成", "变声为", "设置成", "设置为", "来个", "来点",
+    "用", "说", "换",
+)
+# 询问能力/条件句不短路：这些要说方言不等于现在就换。
+_VOICE_CMD_EXCLUDE = ("吗", "什么", "哪些", "能不能", "可不可以", "会不会", "怎么", "?")
+
+
+def detect_voice_change_command(query: str) -> Optional[str]:
+    """识别明确的口头切音色命令，命中返回交给 change_voice 的 voice_name。
+
+    只短路「换成X / 用X / 换X」这类带动词的祈使句，且 X 必须能在白名单里
+    解析出 voice id；未支持方言（武汉话等）也短路，让工具出解释性拒绝。
+    其余一律返回 None，继续走 LLM，零行为变更。
+    """
+    s = str(query or "").strip().rstrip("。.！!？?~～，,;；").strip()
+    if not s or len(s) > 16:
+        return None
+    if any(k in s for k in _VOICE_CMD_EXCLUDE):
+        return None
+    candidate = None
+    for prefix in _VOICE_CMD_PREFIXES:
+        if s.startswith(prefix):
+            candidate = s[len(prefix):].strip()
+            break
+    if not candidate:
+        return None
+    voice_id, _ = resolve_voice(candidate)
+    if voice_id:
+        return candidate
+    if any(d in candidate for d in _UNSUPPORTED_DIALECTS):
+        return candidate
+    return None
 
 
 change_voice_function_desc = {
