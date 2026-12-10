@@ -63,6 +63,8 @@ def _make_provider(fake, cooldown=60):
         "group_id": "fuguoai_family_01",
         "similarity_threshold": 70,
         "quota_error_cooldown_seconds": cooldown,
+        # 本测试只验证熔断逻辑；单成员仍允许识别，隔离"最小候选门槛"变量
+        "min_speakers_for_identify": 1,
     }
     p = VoiceprintProvider(cfg)
     p.speakers = [{"voiceprint_id": "vp_1", "name": "爸爸", "created_at": "t"}]

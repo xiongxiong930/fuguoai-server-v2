@@ -12,7 +12,8 @@
 - **多租户隔离（#145，示范轴）**：doc 带 ``tenant_id``（默认 ``default`` 单租户），
   检索 / core 注入 / 管理 API 均按 ``tenant_id`` 隔离；跨租户一律不可见。
   既有条目无 ``tenant_id`` 字段 → 按 ``default`` 处理（向后兼容，现有部署零变更）。
-  设备对话路径的 tenant 解析（device → tenant 映射）为后续接入点，当前默认 ``default``。
+  设备对话路径按 ``BrandKB.device_tenant_map``（device_id → tenant_id）解析；
+  未配置或未命中按 ``BrandKB.tenant_id``（缺省 ``default``）处理，零行为变更。
 - 复用 FamilyRAG 的检索范式（可插拔 embedding / 向量自动迁移 / 余弦 top-k / 原子写 / 内存缓存 + 锁外落盘）。
 """
 
@@ -331,6 +332,41 @@ def _global_config():
         return get_config() or {}
     except Exception:
         return {}
+
+
+def resolve_tenant_id(config=None, device_id="") -> str:
+    """解析当前连接应使用的 BrandKB 租户（device → tenant，未命中走实例默认）。
+
+    生产真值只能来自 ``config_holder.get_config()`` 合并后的配置，禁止直读模板。
+    默认配置下无映射、无 tenant_id → 返回 ``default``，与既有行为完全一致；
+    和平里等甲方实例在 ``data/.config.yaml`` 里配置 ``device_tenant_map`` 即可
+    让对应设备读到自己的知识条目，其他设备仍走 ``default``，互不串线。
+    """
+    cfg = (config if isinstance(config, dict) else _global_config()).get("BrandKB", {}) or {}
+    mapping = cfg.get("device_tenant_map") or {}
+    dev = str(device_id or "").strip()
+    if dev and isinstance(mapping, dict):
+        tid = mapping.get(dev)
+        if tid:
+            return str(tid).strip()
+    return str(cfg.get("tenant_id") or _DEFAULT_TENANT).strip()
+
+
+def resolve_tool_triggers(config=None, device_id="") -> list:
+    """当前租户下 search_brand_kb 的附加门控词（配置词 + 非默认租户名）。
+
+    默认空列表；仅当甲方实例显式配置启用后才影响工具下发。
+    """
+    cfg = (config if isinstance(config, dict) else _global_config()).get("BrandKB", {}) or {}
+    out = []
+    for x in (cfg.get("tool_triggers") or []):
+        s = str(x).strip()
+        if s:
+            out.append(s)
+    tid = resolve_tenant_id(config, device_id)
+    if tid and tid != _DEFAULT_TENANT:
+        out.append(tid.lower())
+    return out
 
 
 def get_brand_kb(config=None):

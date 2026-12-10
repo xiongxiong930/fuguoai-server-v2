@@ -59,8 +59,9 @@ def _user_id(user: dict) -> str:
     return (user or {}).get("user_id") or (user or {}).get("openid") or "unknown"
 
 
-def _provider():
-    return get_voiceprint_provider(get_config())
+def _provider(user_id=""):
+    """按用户取 provider：多租户开启后各用户独立 group/注册表，天然隔离。"""
+    return get_voiceprint_provider(get_config(), user_id=user_id)
 
 
 @register_routes
@@ -104,7 +105,7 @@ async def handle_enroll(request):
     if len(wav) > _MAX_WAV_BYTES:
         return _add_cors(_err(413, "too_large", "音频超过 2MB（建议 1-8s 人声）"))
 
-    provider = _provider()
+    provider = _provider(uid)
     if provider is None:
         return _add_cors(_err(400, "not_configured",
                               "声纹未配置（需 voiceprint.provider=tencent + 密钥 + group_id）"))
@@ -128,7 +129,8 @@ async def handle_list(request):
     if isinstance(user, web.Response):
         return _add_cors(user)
 
-    provider = _provider()
+    uid = _user_id(user)
+    provider = _provider(uid)
     if provider is None:
         return _add_cors(_err(400, "not_configured", "声纹未配置"))
     return _add_cors(web.json_response(
@@ -146,7 +148,7 @@ async def handle_delete(request):
     if not vid:
         return _add_cors(_err(400, "bad_request", "缺少 voiceprint_id"))
 
-    provider = _provider()
+    provider = _provider(uid)
     if provider is None:
         return _add_cors(_err(400, "not_configured", "声纹未配置"))
     result = await provider.delete_speaker(vid)

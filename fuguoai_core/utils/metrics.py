@@ -93,6 +93,17 @@ class _Metrics:
         """Gauge 自减，等价于 ``inc_gauge(name, -value, labels)``。"""
         self.inc_gauge(name, -value, labels)
 
+    def set_peak_gauge(self, name, value, labels=None, help_text=None):
+        """原子地把 gauge 更新为历史峰值（并发上限观测用，只增不减）。"""
+        key = _labels_key(labels)
+        with self._lock:
+            if help_text and name not in self._help:
+                self._help[name] = help_text
+            self._gauges.setdefault(name, {})
+            cur = self._gauges[name].get(key, 0.0)
+            if float(value) > cur:
+                self._gauges[name][key] = float(value)
+
     def declare_counter(self, name, help_text):
         """预声明 counter：无数据时也出现在 ``/metrics`` 中；无条件覆盖 help。"""
         with self._lock:

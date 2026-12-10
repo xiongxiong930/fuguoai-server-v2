@@ -129,7 +129,13 @@ def _validate(payload: dict):
         v = payload["tts_provider"]
         if not isinstance(v, str) or not v:
             return False, "tts_provider 不能为空字符串", {}
-        supported = list((_global_config().get("TTS") or {}).keys())
+        # 真值(_config.yaml 合并) ∪ 模板 的 provider 集合；兼容 router 别名。
+        # 修复：模板缺 AliyunTTS 曾导致写 AliyunTTS 被 422 拒（音色热切失效）。
+        from fuguoai_core.utils import tts_truth
+
+        supported = tts_truth.supported_providers(
+            tts_truth.runtime_config(), _global_config()
+        )
         if supported and v not in supported:
             return False, f"tts_provider 不在已配置服务商列表: {supported}", {}
         cleaned["tts_provider"] = v
@@ -179,8 +185,13 @@ def _effective(device_id) -> dict:
     """设备覆盖值 + 全局默认，合并出该设备的生效配置。"""
     store = get_agent_config_store()
     row = store.get_config(device_id) or {}
-    g = _global_config()
-    provider = row.get("tts_provider") or (g.get("selected_module") or {}).get("TTS")
+    # 读运行时配置真值（config.yaml ⊕ data/.config.yaml），不再直读模板：
+    # 模板 selected_module.TTS=TencentTTS/voice=402001 与真实运行的
+    # router→aliyun→AliyunTTS.longanqin_v3 不符，曾导致小程序音色全显示错。
+    from fuguoai_core.utils import tts_truth
+
+    g = tts_truth.runtime_config() or _global_config()
+    provider = tts_truth.effective_provider(g, str(row.get("tts_provider") or ""))
     gv = ((g.get("TTS") or {}).get(provider) or {}) if provider else {}
     speed = row.get("speed")
     volume = row.get("volume")

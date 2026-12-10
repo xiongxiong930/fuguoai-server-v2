@@ -79,6 +79,12 @@ class SimpleHttpServer:
 
     async def handle_metrics(self, request):
         """Prometheus 文本格式指标端点，供监控系统抓取。"""
+        # SLA 举证：每次抓取留一条节流心跳（60s 一次），异常全吞不影响指标响应。
+        try:
+            from fuguoai_core.utils.sla_evidence import record_heartbeat
+            record_heartbeat()
+        except Exception:
+            pass
         return web.Response(
             text=METRICS.render(),
             content_type="text/plain",

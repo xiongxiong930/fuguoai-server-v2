@@ -141,8 +141,9 @@ def _info(conn, msg: str) -> None:
 async def _run_identify(conn, gate: dict) -> None:
     """后台异步声纹识别（非阻塞）。结果写入 gate['state']。"""
     try:
-        from fuguoai_core.utils.voiceprint_provider import get_voiceprint_provider
-        vp = get_voiceprint_provider(getattr(conn, "config", None) or {})
+        # 复用连接初始化时按设备归属选好的 provider（多租户下 group 与 ASR 识别一致），
+        # 不再按默认 group 重新构造——否则打断门控会用错用户组。
+        vp = getattr(conn, "voiceprint_provider", None)
         if vp is None:
             # 声纹未启用 → 不 reject（保守）
             gate["state"] = "accepted"

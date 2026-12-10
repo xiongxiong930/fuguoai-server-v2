@@ -36,6 +36,11 @@ from fuguoai_core.utils.voiceprint_provider import (  # noqa: E402
 )
 from fuguoai_core.utils.dialogue import Dialogue  # noqa: E402
 
+# pytest 混跑多测试文件时，模块级 _DATA_DIR 可能已被别的测试文件设成其 tmp；
+# 显式同步到本文件的 _TMP，消除测试间 env 冲突（不改产品代码）。
+vp_mod._DATA_DIR = _TMP
+vp_mod._REGISTRY_PATH = os.path.join(_TMP, "voiceprint_registry.json")
+
 PASS = 0
 
 
@@ -88,17 +93,26 @@ class FakeCloud:
         raise AssertionError(f"unexpected action {action}")
 
 
-def _make_provider(fake):
+def _make_provider(fake, min_speakers=2):
     cfg = {
         "provider": "tencent",
         "secret_id": "AKID_MOCK",
         "secret_key": "MOCK_SECRET",
         "group_id": "fuguoai_family_01",
         "similarity_threshold": 70,
+        "min_speakers_for_identify": min_speakers,
     }
     p = VoiceprintProvider(cfg)
     p._call = fake.call.__get__(p, VoiceprintProvider)
     return p
+
+
+def _two_speakers(p):
+    """注入 2 名成员，满足 1:N 最小候选门槛。"""
+    p.speakers = [
+        {"voiceprint_id": "vp_爸爸", "name": "爸爸", "created_at": "t"},
+        {"voiceprint_id": "vp_妈妈", "name": "妈妈", "created_at": "t"},
+    ]
 
 
 # ───────────────────────── 用例 ─────────────────────────
@@ -131,7 +145,7 @@ def test_enroll_and_persist():
     assert res["ok"] is True
     assert res["voiceprint_id"] == "vp_爸爸"
     assert res["name"] == "爸爸"
-    reg_path = os.path.join(_TMP, "voiceprint_registry.json")
+    reg_path = vp_mod._REGISTRY_PATH
     assert os.path.exists(reg_path)
     with open(reg_path, encoding="utf-8") as fh:
         data = json.load(fh)
@@ -159,6 +173,7 @@ def test_persistence_reload():
 def test_identify_success_reverse_lookup():
     fake = FakeCloud()
     p = _make_provider(fake)
+    _two_speakers(p)
     name = asyncio.run(p.identify_speaker(b"FAKE_WAV_BYTES", "sess1"))
     assert name == "爸爸"
     assert "VoicePrintGroupVerify" in fake.calls
@@ -172,9 +187,32 @@ def test_identify_below_threshold():
         ]}
     })
     p = _make_provider(fake)
+    _two_speakers(p)
     name = asyncio.run(p.identify_speaker(b"FAKE_WAV_BYTES", "sess2"))
     assert name == "未知说话人"
     ok("identify：低于阈值 → 未知说话人")
+
+
+def test_identify_single_speaker_skipped():
+    """回归 159 '开口叫爸爸'：单成员组做 1:N 必认成该成员 → 应跳过。"""
+    fake = FakeCloud()
+    p = _make_provider(fake)
+    p.speakers = [{"voiceprint_id": "vp_爸爸", "name": "爸爸", "created_at": "t"}]
+    name = asyncio.run(p.identify_speaker(b"FAKE_WAV_BYTES", "sess_single"))
+    assert name is None, "单成员组不应发起 1:N 采信"
+    assert fake.calls == [], "单成员组不应发起腾讯云识别调用"
+    ok("identify：单成员组跳过 1:N（防'开口叫爸爸'），零网络调用")
+
+
+def test_identify_single_speaker_when_gate_disabled():
+    """门槛设 1 恢复旧行为：单成员也可识别（向后兼容可配）。"""
+    fake = FakeCloud()
+    p = _make_provider(fake, min_speakers=1)
+    p.speakers = [{"voiceprint_id": "vp_爸爸", "name": "爸爸", "created_at": "t"}]
+    name = asyncio.run(p.identify_speaker(b"FAKE_WAV_BYTES", "sess_single_off"))
+    assert name == "爸爸"
+    assert "VoicePrintGroupVerify" in fake.calls
+    ok("identify：门槛=1 时单成员可识别（配置向后兼容）")
 
 
 def test_identify_empty_registry_no_network():
@@ -193,12 +231,17 @@ def test_identify_empty_registry_no_network():
     ok("identify：空 registry → None 且零网络调用")
 
 
-def test_prompt_config_format_and_dialogue_injection():
+def _fake_conn_cls():
     class FakeConn:
-        def __init__(self, vp):
+        def __init__(self, vp, who=""):
             self.config = {"voiceprint": {"provider": "tencent"}}
             self.voiceprint_provider = vp
+            self.current_speaker = who
+    return FakeConn
 
+
+def test_prompt_config_format_and_dialogue_injection():
+    FakeConn = _fake_conn_cls()
     p = VoiceprintProvider({
         "provider": "tencent",
         "secret_id": "AKID_MOCK",
@@ -210,12 +253,13 @@ def test_prompt_config_format_and_dialogue_injection():
         {"voiceprint_id": "vp_妈妈", "name": "妈妈", "created_at": "t"},
     ]
 
-    cfg = _voiceprint_prompt_config(FakeConn(p))
+    # 修复后：只注入本轮真命中的说话人（这里命中"妈妈"）
+    cfg = _voiceprint_prompt_config(FakeConn(p, "妈妈"))
     speakers = cfg.get("speakers")
     assert speakers is not None
-    # 格式须与 connection.py:1217 完全一致：'voiceprint_id,name,'
-    assert speakers == ["vp_爸爸,爸爸,", "vp_妈妈,妈妈,"]
-    ok("prompt_config：生成 'id,name,' 串（与 connection.py:1217 一致）")
+    # 格式须与 connection.py 一致：'voiceprint_id,name,'
+    assert speakers == ["vp_妈妈,妈妈,"], "只应注入本轮命中的说话人"
+    ok("prompt_config：命中谁注入谁，生成 'id,name,' 串")
 
     d = Dialogue()
     template = (
@@ -226,19 +270,37 @@ def test_prompt_config_format_and_dialogue_injection():
     out = d._render_dynamic_part(template, "用户偏好简短回答", cfg)
     assert "<speakers_info>" in out
     assert "</speakers_info>" in out
-    assert "- 爸爸：" in out
     assert "- 妈妈：" in out
+    assert "- 爸爸：" not in out, "未命中的说话人不得进 system（防'开口叫爸爸'）"
     assert "用户偏好简短回答" in out
     out2 = d._render_dynamic_part(template, "用户偏好简短回答", cfg)
     assert out2 == out  # memo 缓存等价
-    ok("dialogue 注入：<speakers_info> 含 爸爸/妈妈 + 记忆替换 + memo 缓存")
+    ok("dialogue 注入：<speakers_info> 仅命中者 + 记忆替换 + memo 缓存")
+
+
+def test_prompt_config_not_matched_no_injection():
+    """回归：未命中/熔断/未知说话人 → 不注入任何 speaker（'开口叫爸爸'根因）。"""
+    FakeConn = _fake_conn_cls()
+    p = VoiceprintProvider({
+        "provider": "tencent",
+        "secret_id": "AKID_MOCK",
+        "secret_key": "MOCK_SECRET",
+        "group_id": "fuguoai_family_01",
+    })
+    p.speakers = [{"voiceprint_id": "vp_爸爸", "name": "爸爸", "created_at": "t"}]
+    for who in ("", "未知说话人", "不在注册表的人"):
+        cfg = _voiceprint_prompt_config(FakeConn(p, who))
+        assert "speakers" not in cfg, f"current_speaker={who!r} 不应注入"
+    # 无 current_speaker 属性（老调用方）同样不注入
+    class Bare:
+        config = {"voiceprint": {}}
+        voiceprint_provider = p
+    assert "speakers" not in _voiceprint_prompt_config(Bare())
+    ok("prompt_config：未命中/熔断/未知/无属性 → 零注入（防称呼污染）")
 
 
 def test_prompt_config_disabled_returns_base():
-    class FakeConn:
-        def __init__(self, vp):
-            self.config = {"voiceprint": {"provider": "tencent"}}
-            self.voiceprint_provider = vp
+    FakeConn = _fake_conn_cls()
 
     p = VoiceprintProvider({
         "provider": "tencent",
@@ -261,8 +323,11 @@ def main():
         test_persistence_reload()
         test_identify_success_reverse_lookup()
         test_identify_below_threshold()
+        test_identify_single_speaker_skipped()
+        test_identify_single_speaker_when_gate_disabled()
         test_identify_empty_registry_no_network()
         test_prompt_config_format_and_dialogue_injection()
+        test_prompt_config_not_matched_no_injection()
         test_prompt_config_disabled_returns_base()
     except AssertionError as e:
         print(f"\nFAIL ❌ (after {PASS} checks): {e}")

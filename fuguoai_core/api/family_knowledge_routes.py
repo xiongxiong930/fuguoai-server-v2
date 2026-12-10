@@ -14,6 +14,8 @@
 - POST   /api/v1/family-knowledge/{device_id}/resolve   处置一条矛盾（body: fact_id 必填, strategy=keep_both|merge|override, resolver?）
 - GET    /api/v1/family-knowledge/{device_id}/corrections 列出待核纠错候选（纠错闭环人工闸门）
 - POST   /api/v1/family-knowledge/{device_id}/corrections/approve 人工确认转正（body: fact_id 必填, supersede?）
+- GET    /api/v1/family-knowledge/{device_id}/deletion-certificate   出具删除证明（哈希链+HMAC，含签名状态）
+- POST   /api/v1/family-knowledge/{device_id}/deletion-certificate/verify  离线校验凭证（body: certificate）
 - GET    /api/v1/family-knowledge/{device_id}/export      导出家庭记忆（事实/矛盾/纠错，不含向量）
           ↑ 含 provenance_summary（明说/抽取分布）+ erasure_audit/log（擦除审计摘要与明细）
 - GET    /api/v1/family-knowledge/{device_id}/open-loops   列出待办与承诺（12-08，状态层，不进召回）
@@ -49,6 +51,7 @@ from fuguoai_core.utils.memory_erasure_audit import (
     record_erasure, read_audit as read_erasure_audit, audit_summary as erasure_summary,
 )
 from fuguoai_core.utils.erase_device_data import erase_device_data
+from fuguoai_core.utils.deletion_certificate import build_certificate, verify_certificate
 
 
 TAG = "family_knowledge_routes"
@@ -570,6 +573,42 @@ async def handle_export(request):
     }))
 
 
+async def handle_deletion_certificate(request):
+    """GET /api/v1/family-knowledge/{device_id}/deletion-certificate。
+
+    对外出具删除证明：只含哈希链/计数/时间窗，不含事实原文；未配置签名密钥时
+    如实返回 signature=null（不伪造可信度）。用户态 + 设备归属守卫同导出接口。
+    """
+    err, did = _resolve(request, request.match_info["device_id"])
+    if err:
+        return err
+    _inc_api("DELETION_CERT", did)
+    try:
+        cert = build_certificate(did)
+    except Exception as ex:
+        logger.error(f"删除证明生成失败 device={did}: {ex}")
+        return _err(500, "删除证明生成失败")
+    note = ("已签名，可用 /deletion-certificate/verify 离线校验；当前范围=家庭记忆擦除审计"
+            if cert.get("signature") else
+            "未配置签名密钥：证书仅含哈希链校验，无服务端签名；当前范围=家庭记忆擦除审计")
+    return _add_cors(request, _ok({"device_id": did, "certificate": cert, "note": note}))
+
+
+async def handle_verify_deletion_certificate(request):
+    """POST .../deletion-certificate/verify —— 按当前审计重算并校验凭证。"""
+    err, did = _resolve(request, request.match_info["device_id"])
+    if err:
+        return err
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    cert = (body or {}).get("certificate") if isinstance(body, dict) else None
+    _inc_api("DELETION_CERT_VERIFY", did)
+    result = verify_certificate(cert, device_id=did)
+    return _add_cors(request, _ok({"device_id": did, "verification": result}))
+
+
 async def handle_options(request):
     return _add_cors(request, web.Response(status=204))
 
@@ -589,6 +628,8 @@ def register(app):
     app.router.add_post("/api/v1/family-knowledge/{device_id}/open-loops", handle_open_loops_add)
     app.router.add_post("/api/v1/family-knowledge/{device_id}/open-loops/{fact_id}/status", handle_open_loops_update)
     app.router.add_get("/api/v1/family-knowledge/{device_id}/export", handle_export)
+    app.router.add_get("/api/v1/family-knowledge/{device_id}/deletion-certificate", handle_deletion_certificate)
+    app.router.add_post("/api/v1/family-knowledge/{device_id}/deletion-certificate/verify", handle_verify_deletion_certificate)
     app.router.add_options("/api/v1/family-knowledge/{device_id}", handle_options)
     app.router.add_options("/api/v1/family-knowledge/{device_id}/all", handle_options)
     app.router.add_options("/api/v1/family-knowledge/{device_id}/schema", handle_options)
@@ -597,3 +638,5 @@ def register(app):
     app.router.add_options("/api/v1/family-knowledge/{device_id}/corrections", handle_options)
     app.router.add_options("/api/v1/family-knowledge/{device_id}/corrections/approve", handle_options)
     app.router.add_options("/api/v1/family-knowledge/{device_id}/export", handle_options)
+    app.router.add_options("/api/v1/family-knowledge/{device_id}/deletion-certificate", handle_options)
+    app.router.add_options("/api/v1/family-knowledge/{device_id}/deletion-certificate/verify", handle_options)

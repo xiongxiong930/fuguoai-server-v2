@@ -93,9 +93,22 @@ class TTSProvider(TTSProviderBase):
                 logger.error(f"路由器构建 CosyVoice 后端失败: {e}")
                 self.cosyvoice = None
 
+        # 阿里云百炼 CosyVoice（SSE 流式，全局默认可切此后端）。
+        # 密钥走 env / data secret 文件，不在配置模板里；无配置段则不构建，零行为变化。
+        ali_cfg = tts_section.get("AliyunTTS") or self._section.get("aliyun")
+        self.aliyun = None
+        if ali_cfg:
+            try:
+                self.aliyun = self._tts_factory.create_instance("aliyun", ali_cfg, da)
+            except Exception as e:
+                logger.error(f"路由器构建 AliyunTTS 后端失败: {e}")
+                self.aliyun = None
+
         self.backends = {"tencent": self.tencent}
         if self.cosyvoice is not None:
             self.backends["cosyvoice"] = self.cosyvoice
+        if self.aliyun is not None:
+            self.backends["aliyun"] = self.aliyun
         self._backends_built = True
 
     def _resolve_dialect(self, conn):
@@ -140,6 +153,9 @@ class TTSProvider(TTSProviderBase):
         # 方言后端不可达 → 自动降级腾讯云（base 的 _fallback_tts 机制）
         if self.cosyvoice is not None and self.tencent is not None:
             self.cosyvoice._fallback_tts = self.tencent
+        # 阿里云后端不可达 → 同样降级腾讯云（保底有声）
+        if self.aliyun is not None and self.tencent is not None:
+            self.aliyun._fallback_tts = self.tencent
         # 提醒路径兜底：router 自身 _fallback_synth_bytes 落到 tencent
         if self.tencent is not None:
             self._fallback_tts = self.tencent

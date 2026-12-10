@@ -24,7 +24,22 @@ import json
 import threading
 import time
 
+from fuguoai_core.utils.metrics import METRICS
+
 TAG = __name__
+
+# 并发容量举证（合同量化指标）：在线连接数 / 峰值 / 累计建连 / 同设备接管次数。
+# declare_* 保证零连接时 /metrics 也能看到这些序列（值为 0），便于验收抓取。
+_M_ONLINE = "fuguoai_ws_connections_online"
+_M_PEAK = "fuguoai_ws_connections_peak"
+_M_TOTAL = "fuguoai_ws_connections_total"
+_M_REPLACED = "fuguoai_ws_connections_replaced_total"
+_M_OFFLINE = "fuguoai_ws_connections_offline_total"
+METRICS.declare_gauge(_M_ONLINE, "当前在线设备连接数（connection_registry 在线登记数）")
+METRICS.declare_gauge(_M_PEAK, "进程启动以来在线连接数峰值")
+METRICS.declare_counter(_M_TOTAL, "累计 mark_online 建连登记次数")
+METRICS.declare_counter(_M_REPLACED, "同设备被新连接接管的次数")
+METRICS.declare_counter(_M_OFFLINE, "累计实际下线次数")
 
 # 设备活动事件的最小发布间隔（秒），避免高频 touch 刷屏订阅者。
 _ACTIVE_PUBLISH_INTERVAL = 3.0
@@ -86,6 +101,7 @@ class ConnectionRegistry:
             return
         now = time.time()
         with self._lock:
+            replaced = device_id in self._online
             self._online[device_id] = {
                 "session_id": session_id,
                 "conn_uid": conn_uid,
@@ -93,6 +109,13 @@ class ConnectionRegistry:
                 "last_active": now,
                 "client_ip": client_ip,
             }
+            online_count = len(self._online)
+        # 并发指标：旁路观测，任何异常都不影响在线态登记本身
+        METRICS.inc(_M_TOTAL)
+        if replaced:
+            METRICS.inc(_M_REPLACED)
+        METRICS.set_gauge(_M_ONLINE, online_count)
+        METRICS.set_peak_gauge(_M_PEAK, online_count)
         # 旁路：设备上线事件
         _publish({
             "type": "device.online",
@@ -121,6 +144,11 @@ class ConnectionRegistry:
                 self._online.pop(device_id, None)
                 self._last_active_pub.pop(device_id, None)
                 removed = True
+            online_count = len(self._online)
+        # 并发指标：入/下线都刷新当前值，峰值只增不减（异常不影响注销本身）
+        METRICS.set_gauge(_M_ONLINE, online_count)
+        if removed:
+            METRICS.inc(_M_OFFLINE)
         # 旁路：仅在确实下线时发事件
         if removed:
             _publish({

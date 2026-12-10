@@ -12,7 +12,14 @@ import sys
 import types
 from unittest.mock import AsyncMock, MagicMock
 
-sys.path.insert(0, "/opt/fuguoai-server")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+# 本地只验证鉴权逻辑：stub 掉 _handle_auth 用不到的插件装配链
+import types as _types
+_conn = _types.ModuleType("fuguoai_core.connection"); _conn.ConnectionHandler = object
+sys.modules.setdefault("fuguoai_core.connection", _conn)
+_mi = _types.ModuleType("fuguoai_core.utils.modules_initialize"); _mi.initialize_modules = lambda *a, **k: {}
+sys.modules.setdefault("fuguoai_core.utils.modules_initialize", _mi)
 
 TMP = "/tmp/m7_test"
 os.makedirs(TMP, exist_ok=True)
@@ -31,40 +38,40 @@ def test_store():
     db = os.path.join(TMP, "device_agent.db")
     b = DeviceBindingStore(db_path=db)
 
-    tok = b.issue_device_token("AABBCC", "fixedtok123")
+    tok = b.issue_device_token("aabbcc", "fixedtok123")
     assert tok == "fixedtok123", tok
     print("[P1] issue ok (row absent -> upsert insert)")
 
     # 真实绑定顺序：先 set_status(active) 再 issue，验证 device_token 与 status 共存
-    b.set_status("AABBCC", "active", user_id="u1")
-    b.issue_device_token("AABBCC", "fixedtok123")
-    assert b.verify_device_token("AABBCC", "fixedtok123") is True
+    b.set_status("aabbcc", "active", user_id="u1")
+    b.issue_device_token("aabbcc", "fixedtok123")
+    assert b.verify_device_token("aabbcc", "fixedtok123") is True
     print("[P1] verify ok (correct token, active)")
 
-    assert b.verify_device_token("AABBCC", "fixedtok123") is True
+    assert b.verify_device_token("aabbcc", "fixedtok123") is True
     print("[P1] verify ok (correct token)")
 
-    assert b.verify_device_token("AABBCC", "wrong") is False
+    assert b.verify_device_token("aabbcc", "wrong") is False
     print("[P1] verify reject (wrong token)")
 
     # 防冒充：用他人 device-id + 真实 token
-    assert b.verify_device_token("SPOOFID", "fixedtok123") is False
+    assert b.verify_device_token("spoofid", "fixedtok123") is False
     print("[P1] verify reject (spoofed device-id)")
 
     # 未激活拒绝
-    b.set_status("AABBCC", "unbound", user_id="u1")
-    assert b.verify_device_token("AABBCC", "fixedtok123") is False
+    b.set_status("aabbcc", "unbound", user_id="u1")
+    assert b.verify_device_token("aabbcc", "fixedtok123") is False
     print("[P1] verify reject (unbound)")
-    b.set_status("AABBCC", "active", user_id="u1")
+    b.set_status("aabbcc", "active", user_id="u1")
 
     # 清除后拒绝
-    b.clear_device_token("AABBCC")
-    assert b.verify_device_token("AABBCC", "fixedtok123") is False
+    b.clear_device_token("aabbcc")
+    assert b.verify_device_token("aabbcc", "fixedtok123") is False
     print("[P1] verify reject (after clear)")
 
     # 重新签发 + get
-    b.issue_device_token("AABBCC", "tok2")
-    assert b.get_device_token("AABBCC") == "tok2"
+    b.issue_device_token("aabbcc", "tok2")
+    assert b.get_device_token("aabbcc") == "tok2"
     print("[P1] get ok")
     print("PART1_OK")
 
@@ -87,7 +94,7 @@ async def test_handle_bind():
     btok = rec["bind_token"]
 
     req = MagicMock()
-    req.json = AsyncMock(return_value={"device_id": "DEVX", "bind_token": btok})
+    req.json = AsyncMock(return_value={"device_id": "devx", "bind_token": btok})
     req.headers = {}
 
     resp = await dr.handle_bind(req)
@@ -98,7 +105,7 @@ async def test_handle_bind():
 
     # idempotent 分支也返回 device_token
     req2 = MagicMock()
-    req2.json = AsyncMock(return_value={"device_id": "DEVX", "bind_token": btok})
+    req2.json = AsyncMock(return_value={"device_id": "devx", "bind_token": btok})
     req2.headers = {}
     resp2 = await dr.handle_bind(req2)
     body2 = json.loads(resp2.body)
@@ -108,9 +115,14 @@ async def test_handle_bind():
 
 
 # ── Part3: _handle_auth device_ws_auth 分支 ──────────────────────────
+class FakeHeaders:
+    def __init__(self, mapping): self._items = list(mapping.items())
+    def raw_items(self): return iter(self._items)
+
+
 class FakeWS:
     def __init__(self, headers):
-        self.request = types.SimpleNamespace(headers=headers)
+        self.request = types.SimpleNamespace(headers=FakeHeaders(headers))
         self.closed = False
 
     async def send(self, m):
@@ -125,6 +137,7 @@ class FakeServer:
         self.auth_enable = auth_enable
         self.device_ws_auth_enable = device_ws_auth_enable
         self.allowed_devices = allowed or set()
+        self.device_ws_auth_allow_json = False
         self.auth = types.SimpleNamespace(
             verify_token=lambda token, client_id=None, username=None: False
         )
@@ -141,19 +154,19 @@ async def test_handle_auth():
 
     # 准备一个已激活设备 + 有效 token（复用 Part1 的库）
     b = DeviceBindingStore(db_path=db)
-    b.issue_device_token("AABBCC", "goodtok")
-    b.set_status("AABBCC", "active", user_id="u1")
+    b.issue_device_token("aabbcc", "goodtok")
+    b.set_status("aabbcc", "active", user_id="u1")
 
     FakeServer._handle_auth = WebSocketServer._handle_auth
 
     # 场景A：device_ws_auth 开 + 有效 token → 放行
     srv = FakeServer(auth_enable=False, device_ws_auth_enable=True)
-    wsA = FakeWS({"device-id": "AABBCC", "authorization": "Bearer goodtok"})
+    wsA = FakeWS({"device-id": "aabbcc", "authorization": "Bearer goodtok"})
     await srv._handle_auth(wsA)
     print("[P3] A pass (valid device token allowed)")
 
     # 场景B：伪造 device-id + 他人有效 token → 拒绝
-    wsB = FakeWS({"device-id": "SPOOFID", "authorization": "Bearer goodtok"})
+    wsB = FakeWS({"device-id": "spoofid", "authorization": "Bearer goodtok"})
     try:
         await srv._handle_auth(wsB)
         print("[P3] B FAIL (should raise)")
@@ -162,7 +175,7 @@ async def test_handle_auth():
         print("[P3] B pass (spoofed device-id rejected)")
 
     # 场景C：无 token → 拒绝
-    wsC = FakeWS({"device-id": "AABBCC"})
+    wsC = FakeWS({"device-id": "aabbcc"})
     try:
         await srv._handle_auth(wsC)
         print("[P3] C FAIL (should raise)")
@@ -171,8 +184,8 @@ async def test_handle_auth():
         print("[P3] C pass (missing token rejected)")
 
     # 场景D：白名单设备始终放行（即便无 token）
-    srv2 = FakeServer(auth_enable=False, device_ws_auth_enable=True, allowed={"AABBCC"})
-    wsD = FakeWS({"device-id": "AABBCC"})
+    srv2 = FakeServer(auth_enable=False, device_ws_auth_enable=True, allowed={"aabbcc"})
+    wsD = FakeWS({"device-id": "aabbcc"})
     await srv2._handle_auth(wsD)
     print("[P3] D pass (allowlist bypass)")
 
