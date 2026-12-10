@@ -177,22 +177,42 @@ def change_voice(conn: "ConnectionHandler", voice_name: str = ""):
         )
 
     device_id = getattr(conn, "device_id", "") or ""
-    # 1) 原地更新 TTS 实例：base 下一轮合成生效；方言 instruction 合成时解析。
+    # 1) 原地更新真正发声的 TTS 实例。
+    #    生产是 router 模式：conn.tts 是路由器，本身没有 voice 属性，
+    #    真正合成的是它的子后端（router.backends["aliyun"]）。
+    #    必须改到每个 carry voice 的实例（含 router 的各子后端 + 兜底），
+    #    否则会误报"已切换"但声音不变。
     changed = False
     tts_inst = getattr(conn, "tts", None)
-    if tts_inst is not None and hasattr(tts_inst, "voice"):
-        old = getattr(tts_inst, "voice")
+
+    def _apply(obj):
+        nonlocal changed
+        if obj is None or not hasattr(obj, "voice"):
+            return
+        old = getattr(obj, "voice")
         if str(old) != str(voice_id):
-            tts_inst.voice = voice_id
+            obj.voice = voice_id
             changed = True
             logger.bind(tag=TAG).info(
-                f"音色热切: device={device_id} {old}→{voice_id}"
+                f"音色热切: device={device_id} {type(obj).__name__} {old}→{voice_id}"
             )
 
+    if tts_inst is not None:
+        _apply(tts_inst)
+        # router：子后端各自持有 voice，逐一同步；兜底也同步避免主/兜底打架
+        backends = getattr(tts_inst, "backends", None)
+        if isinstance(backends, dict):
+            for b in backends.values():
+                _apply(b)
+        _apply(getattr(tts_inst, "_fallback_tts", None))
+        for attr in ("aliyun", "tencent", "cosyvoice"):
+            _apply(getattr(tts_inst, attr, None))
+
     # 2) 持久化到设备配置：重连 overlay 重新注入，小程序同步显示。
-    #    音色本来就是目标值时跳过写库（避免无意义写入 + 误报"已切换"）。
+    #    即使本次会话没有在线 TTS 实例（懒初始化未触发），配置也必须落库，
+    #    下一轮建连时由 overlay 生效。
     persisted = False
-    if device_id and changed:
+    if device_id:
         try:
             from fuguoai_core.utils.agent_config_store import get_agent_config_store
 

@@ -77,13 +77,14 @@ def test_change_voice_hot_and_persist(monkeypatch):
 
 
 def test_change_voice_noop_when_same(monkeypatch):
-    """已是该音色：不重复持久化，回话说明当前状态。"""
+    """已是该音色：不热切，但仍确保配置落库（避免 router 模式漏写）。"""
     saved = {}
     _patch_store(monkeypatch, saved)
     conn = _Conn(voice="longanqin_v3")
     r = cv.change_voice(conn, "换成琴琴")
     assert conn.tts.voice == "longanqin_v3"
-    assert "已经是" in r.response
+    assert saved["fields"]["voice"] == "longanqin_v3"
+    assert "琴琴" in r.response
 
 
 def test_change_voice_invalid_keeps_state(monkeypatch):
@@ -104,3 +105,28 @@ def test_registered_as_system_ctl():
     item = all_function_registry.get("change_voice")
     assert item is not None
     assert item.type == ToolType.SYSTEM_CTL
+
+
+class _RouterLike:
+    """模拟生产 router：自身无 voice，真正发声在 backends 子实例。"""
+
+    def __init__(self, backend_voice="longanqin_v3"):
+        self.backends = {"aliyun": _TTS(backend_voice), "tencent": _TTS("402001")}
+        self.aliyun = self.backends["aliyun"]
+        self._fallback_tts = self.backends["tencent"]
+
+
+def test_change_voice_updates_router_backends(monkeypatch):
+    """router 模式：必须改到子后端 voice，且即使 router 自身无 voice 也要写库。"""
+    saved = {}
+    _patch_store(monkeypatch, saved)
+    router = _RouterLike(backend_voice="longanqin_v3")
+    conn = _Conn()
+    conn.tts = router
+
+    r = cv.change_voice(conn, "换成四川话")
+    assert router.aliyun.voice == "longanhuan_v3@四川话"
+    # 兜底也同步，避免主/兜底音色打架
+    assert router._fallback_tts.voice == "longanhuan_v3@四川话"
+    assert saved["fields"]["voice"] == "longanhuan_v3@四川话"
+    assert "四川话" in r.response
