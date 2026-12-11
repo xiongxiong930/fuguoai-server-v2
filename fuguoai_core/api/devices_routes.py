@@ -43,6 +43,7 @@ from fuguoai_core.device_access import DeviceBindingStore
 from fuguoai_core.utils.util import normalize_device_id
 from fuguoai_core.utils.bind_token_store import get_bind_token_store
 from fuguoai_core.utils.device_tenant_store import get_device_tenant_store
+from fuguoai_core.utils.family_access_store import get_family_access_store
 from fuguoai_core.utils.connection_registry import get_connection_registry
 from fuguoai_core.utils.usage_store import get_usage_store
 from fuguoai_core.utils.metrics import METRICS
@@ -99,17 +100,22 @@ def _user_id(user: dict) -> str:
     return (user or {}).get("user_id") or (user or {}).get("openid")
 
 
-def _get_owned_device(binding, uid: str, raw_device_id: str):
-    """大小写/形态归一化匹配「用户名下」设备，返回精确存储 id 的记录；非本人或无匹配返回 None。
+def _get_owned_device(binding, uid: str, raw_device_id: str, permission: str = "read"):
+    """按设备 owner 或家庭授权匹配设备，返回精确存储 id 的记录。
 
-    调用方统一用 404 处理 None，不向非所有者泄露设备存在性。
+    调用方统一用 404 处理 None，不向无权限用户泄露设备存在性。
     """
     did = normalize_device_id(raw_device_id)
+    if not did:
+        return None
     for d in binding.list_all():
-        if normalize_device_id(d.get("device_id", "")) == did:
-            if d.get("user_id") == uid:
-                return d
-            return None  # 命中但非本人，按无权限处理
+        if normalize_device_id(d.get("device_id", "")) != did:
+            continue
+        if get_family_access_store().can_access_device_owner(
+            d.get("user_id"), did, uid, permission
+        ):
+            return d
+        return None
     return None
 
 
@@ -457,9 +463,11 @@ async def handle_list(request):
     # 前端 catch 兜底成空列表。改为单条 SQL 批量聚合后，无论设备数/用量记录
     # 多少都是 1 次索引扫描。
     weekly_map = {s["device_id"]: s for s in usage.get_weekly_summary(7)}
+    family_store = get_family_access_store()
+    accessible = family_store.accessible_device_ids(binding, uid, "read")
     out = []
     for d in binding.list_all():
-        if d.get("user_id") != uid:
+        if d.get("device_id") not in accessible:
             continue
         # 过滤已解绑（unbound）设备：解绑仅改 status 不删行，残留会混入列表
         if d.get("status") == "unbound":
@@ -483,6 +491,9 @@ async def handle_list(request):
         out.append({
             "device_id": did,
             "device_name": d.get("device_name"),
+            "access_role": family_store.role_for_device_owner(
+                d.get("user_id"), did, uid
+            ) or "viewer",
             "status": d.get("status"),
             "activated_at": d.get("activated_at"),
             "online": online,
@@ -589,12 +600,16 @@ async def handle_unbind(request):
 
     binding = DeviceBindingStore()
     # 大小写/形态归一化匹配（兼容 WS 上报大写 MAC 历史行），下游一律用精确存储 id
-    owned = _get_owned_device(binding, uid, device_id)
+    owned = _get_owned_device(binding, uid, device_id, "admin")
     if not owned:
         return _add_cors(request, _err(404, "未找到该设备或无权限"))
 
     binding.set_status(owned["device_id"], "unbound", user_id=uid)
     binding.clear_device_token(owned["device_id"])
+    try:
+        get_family_access_store().revoke_device(owned["device_id"])
+    except Exception as e:
+        logger.warning(f"解绑清理家庭授权失败(已忽略): {e}")
     logger.info(
         f"[审计] 设备解绑: user={uid} device={owned['device_id']} "
         f"time={time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(time.time() + 8 * 3600))} +08:00"
@@ -666,6 +681,10 @@ async def handle_transfer(request):
 
     binding.set_status(exact_id, old_status, user_id=to_uid)
     binding.clear_device_token(exact_id)
+    try:
+        get_family_access_store().revoke_device(exact_id)
+    except Exception as e:
+        logger.warning(f"迁移清理家庭授权失败(已忽略): {e}")
     logger.info(
         f"[审计] 设备账号迁移: device={exact_id} from={old_uid} to={to_uid} "
         f"time={time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(time.time() + 8 * 3600))} +08:00"
@@ -706,14 +725,14 @@ async def handle_intercom(request):
         return _add_cors(request, _err(400, "start 需提供 peer"))
 
     binding = DeviceBindingStore()
-    owned = _get_owned_device(binding, uid, device_id_raw)
+    owned = _get_owned_device(binding, uid, device_id_raw, "use")
     if not owned:
         return _add_cors(request, _err(404, "未找到该设备或无权限"))
     device_id = owned["device_id"]
 
     # peer 归属校验（loopback 例外；MVP 同账号设备互讲，别名映射归主 API 后续接）
     if action == "start" and peer != "loopback":
-        owned_peer = _get_owned_device(binding, uid, peer)
+        owned_peer = _get_owned_device(binding, uid, peer, "use")
         if not owned_peer:
             return _add_cors(request, _err(404, "对端设备未找到或无权限"))
         peer = owned_peer["device_id"]
@@ -803,7 +822,7 @@ async def handle_device_command(request):
             return _add_cors(request, _err(400, "hour 0-23 / minute 0-59"))
 
     binding = DeviceBindingStore()
-    owned = _get_owned_device(binding, uid, device_id_raw)
+    owned = _get_owned_device(binding, uid, device_id_raw, "use")
     if not owned:
         return _add_cors(request, _err(404, "未找到该设备或无权限"))
     device_id = owned["device_id"]
@@ -889,7 +908,7 @@ async def handle_create_cloud_schedule(request):
     uid = _user_id(user)
     device_id_raw = request.match_info.get("device_id", "").strip()
     binding = DeviceBindingStore()
-    owned = _get_owned_device(binding, uid, device_id_raw)
+    owned = _get_owned_device(binding, uid, device_id_raw, "use")
     if not owned:
         return _add_cors(request, _err(404, "未找到该设备或无权限"))
     device_id = owned["device_id"]
@@ -938,7 +957,7 @@ async def handle_update_cloud_schedule(request):
     device_id_raw = request.match_info.get("device_id", "").strip()
     task_id_raw = request.match_info.get("task_id", "").strip()
     binding = DeviceBindingStore()
-    owned = _get_owned_device(binding, uid, device_id_raw)
+    owned = _get_owned_device(binding, uid, device_id_raw, "use")
     if not owned:
         return _add_cors(request, _err(404, "未找到该设备或无权限"))
     device_id = owned["device_id"]
@@ -973,7 +992,7 @@ async def handle_delete_cloud_schedule(request):
     device_id_raw = request.match_info.get("device_id", "").strip()
     task_id_raw = request.match_info.get("task_id", "").strip()
     binding = DeviceBindingStore()
-    owned = _get_owned_device(binding, uid, device_id_raw)
+    owned = _get_owned_device(binding, uid, device_id_raw, "use")
     if not owned:
         return _add_cors(request, _err(404, "未找到该设备或无权限"))
     device_id = owned["device_id"]
@@ -1017,13 +1036,19 @@ async def handle_delete_device(request):
         (d for d in binding.list_all() if normalize_device_id(d.get("device_id", "")) == did),
         None,
     )
-    if not owned or owned.get("user_id") != uid:
-        # 不向非所有者泄露设备存在性
+    if not owned or not get_family_access_store().can_access_device_owner(
+        owned.get("user_id"), did, uid, "admin"
+    ):
+        # 不向无权限用户泄露设备存在性
         return _add_cors(request, _err(404, "未找到该设备或无权限"))
     if owned.get("status") != "unbound":
         return _add_cors(request, _err(403, "仅可删除已解绑(unbound)的设备"))
 
     binding.delete(owned["device_id"])
+    try:
+        get_family_access_store().revoke_device(owned["device_id"])
+    except Exception as e:
+        logger.warning(f"删除清理家庭授权失败(已忽略): {e}")
     logger.info(
         f"[审计] 设备删除: user={uid} device={owned['device_id']} "
         f"time={time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(time.time() + 8 * 3600))} +08:00"

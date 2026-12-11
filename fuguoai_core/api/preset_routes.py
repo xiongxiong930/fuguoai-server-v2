@@ -30,6 +30,7 @@ from aiohttp import web
 from fuguoai_core.api.registry import register_routes
 from fuguoai_core.guards import api_guard
 from fuguoai_core.utils.agent_config_store import get_agent_config_store
+from fuguoai_core.utils.family_access_store import get_family_access_store
 from fuguoai_core.utils.preset_store import get_all_presets, get_preset, preset_config
 from fuguoai_core.device_access import DeviceBindingStore
 from fuguoai_core.utils.util import normalize_device_id
@@ -78,15 +79,10 @@ def _user_id(user: dict) -> str:
 
 
 def _owned_device(user: dict, device_id: str) -> bool:
-    """判断 device_id 是否归属于该用户。"""
-    uid = _user_id(user)
-    binding = DeviceBindingStore()
-    owned = None
-    for d in binding.list_all():
-        if d.get("device_id") == device_id:
-            owned = d
-            break
-    return bool(owned and owned.get("user_id") == uid)
+    """判断 device_id 是否可由该用户修改（owner 或家庭 member 以上）。"""
+    return get_family_access_store().can_access(
+        DeviceBindingStore(), _user_id(user), device_id, "write"
+    )
 
 
 def _prepare_apply_fields(cfg: dict, preset_id: str = "") -> dict:

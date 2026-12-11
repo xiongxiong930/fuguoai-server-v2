@@ -24,6 +24,7 @@ from fuguoai_core.guards import api_guard
 from fuguoai_core.device_access import DeviceBindingStore
 from fuguoai_core.utils.util import normalize_device_id
 from fuguoai_core.utils.agent_config_store import get_agent_config_store
+from fuguoai_core.utils.family_access_store import get_family_access_store
 
 TAG = "voice_routes"
 logger = logging.getLogger(TAG)
@@ -56,16 +57,16 @@ def _user_id(user):
     return (user or {}).get("user_id") or (user or {}).get("openid")
 
 
-def _owned(device_id, user):
-    """按归一化 device_id 判断归属，避免大小写/冒号形态绕过隔离。"""
-    uid = _user_id(user)
-    did = normalize_device_id(device_id)
-    if not uid or not did:
-        return False
-    return any(
-        d.get("user_id") == uid and normalize_device_id(d.get("device_id", "")) == did
-        for d in DeviceBindingStore().list_all()
+def _can_access(device_id, user, permission="read"):
+    """按设备 owner 或家庭授权判断权限。"""
+    return get_family_access_store().can_access(
+        DeviceBindingStore(), _user_id(user), device_id, permission
     )
+
+
+def _owned(device_id, user):
+    """兼容旧调用：写权限。"""
+    return _can_access(device_id, user, "write")
 
 
 def _trigger_hot_reload(device_id):
@@ -101,7 +102,7 @@ async def handle_get_options(request):
     query = getattr(request, "query", {}) or {}
     device_id = normalize_device_id(query.get("device_id", ""))
     # 多用户隔离 v1：device_id 只用于本人设备；陌生设备直接忽略，不泄露其音色配置。
-    if device_id and not _owned(device_id, user):
+    if device_id and not _can_access(device_id, user, "read"):
         device_id = ""
     wanted = str(query.get("provider") or "").strip()
 

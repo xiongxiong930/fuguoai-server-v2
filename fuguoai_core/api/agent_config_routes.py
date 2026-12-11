@@ -35,6 +35,7 @@ from fuguoai_core.api.registry import register_routes
 from fuguoai_core.device_access import DeviceBindingStore
 from fuguoai_core.guards import api_guard
 from fuguoai_core.utils.agent_config_store import get_agent_config_store
+from fuguoai_core.utils.family_access_store import get_family_access_store
 from fuguoai_core.utils.util import normalize_device_id
 
 TAG = "agent_config_routes"
@@ -215,22 +216,14 @@ def _user_id(user) -> str:
     return (user or {}).get("user_id") or (user or {}).get("openid")
 
 
-def _owned_device_id(binding, uid: str, raw_device_id: str):
-    """按归一化 device_id 查本人归属设备；找不到返回 None。
+def _accessible_device_id(binding, uid: str, raw_device_id: str, permission: str = "read"):
+    """按设备 owner 或家庭授权查可访问设备；找不到返回 None。"""
+    return get_family_access_store().accessible_device(binding, uid, raw_device_id, permission)
 
-    多用户隔离 v1：所有按 device_id 读写的用户态接口都必须先过这一层，
-    不能因为 URL 里换了大小写/冒号形态就绕过归属判断。
-    """
-    uid = str(uid or "").strip()
-    did = normalize_device_id(raw_device_id)
-    if not uid or not did:
-        return None
-    for d in binding.list_all():
-        if d.get("user_id") != uid:
-            continue
-        if normalize_device_id(d.get("device_id", "")) == did:
-            return d["device_id"]
-    return None
+
+def _owned_device_id(binding, uid: str, raw_device_id: str):
+    """兼容旧测试名：owner 权限（解绑/删除/授权级）。"""
+    return _accessible_device_id(binding, uid, raw_device_id, "admin")
 
 
 async def handle_options(request):
@@ -246,7 +239,17 @@ async def handle_list(request):
     store = get_agent_config_store()
     binding = DeviceBindingStore()
     _name_map = {d["device_id"]: d.get("device_name") for d in binding.list_all()}
-    rows = store.list_for_user(uid) if uid else store.list_all_configured()
+    if uid:
+        visible = {
+            normalize_device_id(x)
+            for x in get_family_access_store().accessible_device_ids(binding, uid, "read")
+        }
+        rows = [
+            r for r in store.list_all_configured()
+            if normalize_device_id(r.get("device_id") if isinstance(r, dict) else r) in visible
+        ]
+    else:
+        rows = store.list_all_configured()
 
     devices = []
     for r in rows:
@@ -265,7 +268,7 @@ async def handle_get(request):
         return _add_cors(request, user)
 
     raw_device_id = request.match_info.get("device_id")
-    owned_id = _owned_device_id(DeviceBindingStore(), _user_id(user), raw_device_id)
+    owned_id = _accessible_device_id(DeviceBindingStore(), _user_id(user), raw_device_id, "read")
     if not owned_id:
         return _add_cors(request, _err(404, "未找到该设备或无权限"))
     return _add_cors(request, web.json_response(_effective(normalize_device_id(owned_id)), dumps=_dumps))
@@ -279,7 +282,7 @@ async def handle_put(request):
     device_id = normalize_device_id(request.match_info.get("device_id"))
 
     binding = DeviceBindingStore()
-    owned_id = _owned_device_id(binding, _user_id(user), device_id)
+    owned_id = _accessible_device_id(binding, _user_id(user), device_id, "write")
     if not owned_id:
         return _add_cors(request, _err(404, "未找到该设备或无权限"))
     device_id = normalize_device_id(owned_id)
@@ -331,7 +334,7 @@ async def handle_delete(request):
     device_id = normalize_device_id(request.match_info.get("device_id"))
 
     binding = DeviceBindingStore()
-    owned_id = _owned_device_id(binding, _user_id(user), device_id)
+    owned_id = _accessible_device_id(binding, _user_id(user), device_id, "write")
     if not owned_id:
         return _add_cors(request, _err(404, "未找到该设备或无权限"))
     device_id = normalize_device_id(owned_id)
