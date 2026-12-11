@@ -1993,7 +1993,14 @@ class ConnectionHandler:
                 if _bkb is not None:
                     from fuguoai_core.utils.brand_kb import resolve_tenant_id
                     _tid = resolve_tenant_id(self.config, getattr(self, "device_id", ""))
-                    brand_block = _bkb.render_core(tenant_id=_tid)
+                    # 每轮注入：core 保底 + 按本轮 query 语义命中的长尾知识
+                    # （原 render_core 只注 2 条 core，长尾靠工具门控常不命中→知识库形同没接）
+                    _render = getattr(_bkb, "render_for_query", None)
+                    brand_block = (
+                        _render(query, tenant_id=_tid)
+                        if callable(_render)
+                        else _bkb.render_core(tenant_id=_tid)
+                    )
                     if brand_block:
                         memory_str = (
                             brand_block + "\n" + memory_str if memory_str else brand_block

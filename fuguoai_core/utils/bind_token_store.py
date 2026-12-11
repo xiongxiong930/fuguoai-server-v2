@@ -72,21 +72,31 @@ class BindTokenStore:
                 "token TEXT PRIMARY KEY, user_id TEXT, created_at INTEGER, "
                 "expires_at INTEGER, used_at INTEGER, device_id TEXT)"
             )
+            # 租户归属（2026-12-11）：甲方小程序领 token 时声明 tenant_id，
+            # 绑定成功时写入 device_tenant_map。旧库缺列则补，零行为变更。
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(device_bind_tokens)").fetchall()}
+            if "tenant_id" not in cols:
+                conn.execute("ALTER TABLE device_bind_tokens ADD COLUMN tenant_id TEXT")
             conn.commit()
         except sqlite3.Error as e:
             logger.error(f"建表失败: {e}")
 
-    def issue(self, user_id: str, ttl: int = 600) -> dict:
-        """签发一次性 bind_token。返回 {bind_token, expires_at, expires_in}。"""
+    def issue(self, user_id: str, ttl: int = 600, tenant_id: str = "") -> dict:
+        """签发一次性 bind_token。返回 {bind_token, expires_at, expires_in}。
+
+        tenant_id：甲方小程序声明的租户（如 hepingli）；主小程序不传则空，
+        绑定时不会写设备租户映射，行为与旧版一致。
+        """
         token = secrets.token_hex(16)  # 32 hex 字符，稳落在固件 token[64] 内
         now = int(time.time())
+        tid = str(tenant_id or "").strip()
         try:
             conn = self._connect()
             conn.execute(
                 "INSERT INTO device_bind_tokens("
-                "token, user_id, created_at, expires_at, used_at, device_id) "
-                "VALUES(?, ?, ?, ?, NULL, NULL)",
-                (token, user_id, now, now + ttl),
+                "token, user_id, created_at, expires_at, used_at, device_id, tenant_id) "
+                "VALUES(?, ?, ?, ?, NULL, NULL, ?)",
+                (token, user_id, now, now + ttl, tid or None),
             )
             conn.commit()
         except sqlite3.Error as e:
@@ -101,7 +111,7 @@ class BindTokenStore:
         try:
             conn = self._connect()
             r = conn.execute(
-                "SELECT token, user_id, created_at, expires_at, used_at, device_id "
+                "SELECT token, user_id, created_at, expires_at, used_at, device_id, tenant_id "
                 "FROM device_bind_tokens WHERE token=?",
                 (token,),
             ).fetchone()
@@ -117,6 +127,7 @@ class BindTokenStore:
             "expires_at": r[3],
             "used_at": r[4],
             "device_id": r[5],
+            "tenant_id": r[6] if len(r) > 6 else "",
         }
 
     def mark_used(self, token: str, device_id: str) -> None:

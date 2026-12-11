@@ -262,6 +262,56 @@ class BrandKB:
             return ""
         return "【复果品牌知识（核心）】\n" + "\n".join(blocks)
 
+    def render_for_query(self, query, tenant_id=_DEFAULT_TENANT, max_chars=1600):
+        """按用户问句注入知识：core 全注 + 语义命中的 longtail 追加。
+
+        原 render_core 只注 category=core（生产仅 2 条），其余品类（街道文旅、
+        数据口径、防误答规则等长尾）只能靠工具门控按需查，而门控词常不命中
+        日常问句 → 知识库形同没接。这里在每轮注入时按 query 检索 top-K 长尾，
+        与 core 一起送进模型，带字符预算防止 token 膨胀。
+
+        core 始终保留（回答边界/身份），longtail 去重且不与 core 重复。
+        """
+        if not self.enabled:
+            return ""
+        core = self.render_core(tenant_id=tenant_id)
+        if not query:
+            return core
+        try:
+            hits = self.retrieve(query, tenant_id=tenant_id) or []
+        except Exception:
+            return core
+        data = self._get_mem()
+        # core 已有 title 集合，避免长尾重复注入
+        core_titles = {
+            d.get("title", "") for d in data.get("docs", [])
+            if d.get("category") == "core"
+            and (d.get("tenant_id") or _DEFAULT_TENANT) == (tenant_id or _DEFAULT_TENANT)
+        }
+        extra = []
+        used = 0
+        for d in hits:
+            if d.get("category") == "core":
+                continue
+            # 二次租户隔离：不信任上游 retrieve 的过滤，渲染层再挡一层防串味
+            if (d.get("tenant_id") or _DEFAULT_TENANT) != (tenant_id or _DEFAULT_TENANT):
+                continue
+            if d.get("status", "published") != "published":
+                continue
+            title = d.get("title", "")
+            text = d.get("text", "")
+            if not text or title in core_titles:
+                continue
+            line = f"- {title}：{text}"
+            if used + len(line) > max_chars:
+                break
+            extra.append(line)
+            used += len(line)
+        if not extra:
+            return core
+        block = "【品牌知识（相关）】\n" + "\n".join(extra)
+        return (core + "\n" + block) if core else block
+
     # ---- 管理 / 审核 API ----
     def list_docs(self, status_filter=None, tenant_id=None):
         """列出条目。tenant_id=None 表示跨租户全量（管理视图）；否则按租户过滤。"""
@@ -342,9 +392,20 @@ def resolve_tenant_id(config=None, device_id="") -> str:
     和平里等甲方实例在 ``data/.config.yaml`` 里配置 ``device_tenant_map`` 即可
     让对应设备读到自己的知识条目，其他设备仍走 ``default``，互不串线。
     """
+    # 动态映射优先（绑定时自动写入，无需改 yaml/重启）。惰性 import 避免模块循环。
+    # 未命中则回退静态 device_tenant_map → tenant_id → default，旧行为不变。
+    dev = str(device_id or "").strip()
+    if dev:
+        try:
+            from fuguoai_core.utils.device_tenant_store import get_device_tenant_store
+
+            dynamic = get_device_tenant_store().get(dev)
+            if dynamic:
+                return dynamic
+        except Exception:
+            pass  # 存储不可用（首次建表/损坏）→ 静默回退静态配置
     cfg = (config if isinstance(config, dict) else _global_config()).get("BrandKB", {}) or {}
     mapping = cfg.get("device_tenant_map") or {}
-    dev = str(device_id or "").strip()
     if dev and isinstance(mapping, dict):
         tid = mapping.get(dev)
         if tid:

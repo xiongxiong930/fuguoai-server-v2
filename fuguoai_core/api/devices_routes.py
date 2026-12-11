@@ -31,6 +31,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 
 import yaml
@@ -41,6 +42,7 @@ from fuguoai_core.guards import api_guard
 from fuguoai_core.device_access import DeviceBindingStore
 from fuguoai_core.utils.util import normalize_device_id
 from fuguoai_core.utils.bind_token_store import get_bind_token_store
+from fuguoai_core.utils.device_tenant_store import get_device_tenant_store
 from fuguoai_core.utils.connection_registry import get_connection_registry
 from fuguoai_core.utils.usage_store import get_usage_store
 from fuguoai_core.utils.metrics import METRICS
@@ -54,6 +56,28 @@ TAG = "devices_routes"
 logger = logging.getLogger(TAG)
 
 _BIND_TOKEN_TTL = 600  # 10 分钟
+_TENANT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")  # 租户 ID：小写字母数字/-_，≤32
+
+
+def _sanitize_tenant(value) -> str:
+    """校验租户 ID；非法返回空串（=不写映射，主小程序零行为变更）。"""
+    s = str(value or "").strip().lower()
+    if not s:
+        return ""
+    return s if _TENANT_RE.match(s) else ""
+
+
+def _apply_binding_tenant(device_id: str, tenant_id: str) -> None:
+    """绑定成功时把 device→tenant 落到动态映射（无 tenant 则不写，零行为变更）。"""
+    tid = _sanitize_tenant(tenant_id)
+    if not (device_id and tid):
+        return
+    try:
+        get_device_tenant_store().set(device_id, tid)
+        logger.info(f"设备租户映射已写入: {device_id} → {tid}")
+    except Exception as e:
+        # 映射失败不影响绑定主流程（对话会回退 default，可事后补映射）
+        logger.error(f"写入设备租户映射失败 device={device_id}: {e}")
 
 
 def _dumps(o):
@@ -194,6 +218,9 @@ def register(app):
     app.router.add_post("/api/v1/devices/bind", handle_bind)
     app.router.add_post("/api/v1/devices/bind-by-code", handle_bind_by_code)
     app.router.add_post("/api/v1/devices/unbind", handle_unbind)
+    # 账号迁移（合同附件一「解绑与账号迁移」）：admin token 鉴权，改设备归属
+    app.router.add_post("/api/v1/devices/transfer", handle_transfer)
+    app.router.add_options("/api/v1/devices/transfer", handle_options)
     app.router.add_get("/api/v1/devices", handle_list)
     app.router.add_options("/api/v1/devices", handle_options)
     app.router.add_get("/api/v1/devices/{device_id}/usage", handle_device_usage)
@@ -238,8 +265,15 @@ async def handle_bind_token(request):
     uid = _user_id(user)
     if not uid:
         return _add_cors(request, _err(400, "无法确定当前用户"))
+    # 甲方小程序在领 token 时声明 tenant_id（如 hepingli），随 token 落到 binding；
+    # 主小程序不传 → 空 → 绑定时不写映射，行为与旧版完全一致。
     try:
-        res = get_bind_token_store().issue(uid, ttl=_BIND_TOKEN_TTL)
+        body = await request.json()
+    except Exception:
+        body = {}
+    tenant = _sanitize_tenant(body.get("tenant_id")) if isinstance(body, dict) else ""
+    try:
+        res = get_bind_token_store().issue(uid, ttl=_BIND_TOKEN_TTL, tenant_id=tenant)
     except Exception as e:
         logger.error(f"签发 bind_token 失败: {e}")
         return _add_cors(request, _err(500, "签发绑定令牌失败"))
@@ -248,6 +282,7 @@ async def handle_bind_token(request):
             "bind_token": res["bind_token"],
             "expires_in": res["expires_in"],
             "expires_at": res["expires_at"],
+            "tenant_id": tenant,
         },
         dumps=_dumps,
     ))
@@ -312,6 +347,7 @@ async def handle_bind(request):
         # 一次性令牌已用：同设备幂等放行，异设备拒绝
         if rec.get("device_id") == device_id:
             dtoken = binding.get_device_token(device_id)
+            _apply_binding_tenant(device_id, rec.get("tenant_id"))
             resp = {"ok": True, "device_id": device_id, "user_id": rec["user_id"],
                     "status": "active", "idempotent": True}
             if dtoken:
@@ -322,6 +358,7 @@ async def handle_bind(request):
     # 正常绑定
     binding.set_status(device_id, "active", user_id=rec["user_id"])
     store.mark_used(token, device_id)
+    _apply_binding_tenant(device_id, rec.get("tenant_id"))
     dtoken = binding.issue_device_token(device_id)
     logger.info(f"设备绑定成功 device={device_id} → user={rec['user_id']}")
     resp = {"ok": True, "device_id": device_id, "user_id": rec["user_id"], "status": "active"}
@@ -408,6 +445,9 @@ async def handle_list(request):
     binding = DeviceBindingStore()
     reg = get_connection_registry()
     usage = get_usage_store()
+    # 设备实时状态（电量等）：固件未上报时 get() 返回 battery=None + reported=false，绝不伪造
+    from fuguoai_core.utils.device_status_store import get_device_status_store
+    status_store = get_device_status_store()
     # 今日用量按设备索引，避免每条设备各跑一次聚合
     daily = {s["device_id"]: s for s in usage.get_daily_summary()}
     # 近 7 天用量一次性批量聚合（新增 get_weekly_summary），消除原 N+1：
@@ -439,6 +479,7 @@ async def handle_list(request):
             client_ip = None
         today = daily.get(did) or {}
         weekly = weekly_map.get(did) or {}
+        dev_status = status_store.get(did)
         out.append({
             "device_id": did,
             "device_name": d.get("device_name"),
@@ -448,6 +489,8 @@ async def handle_list(request):
             "connected_at": connected_at,
             "client_ip": client_ip,
             "last_active": last_active,
+            "battery": dev_status["battery"],
+            "battery_reported": dev_status["battery_reported"],
             "today": {
                 "sessions": today.get("sessions", 0),
                 "turns": today.get("turns", 0),
@@ -558,6 +601,79 @@ async def handle_unbind(request):
     )
     return _add_cors(request, web.json_response(
         {"ok": True, "device_id": owned["device_id"], "status": "unbound"}, dumps=_dumps
+    ))
+
+
+# ─────────────────────────────────────────────────────────
+# 运营：设备账号迁移（合同附件一「解绑与账号迁移」）
+# ─────────────────────────────────────────────────────────
+def _is_admin(request) -> bool:
+    """与 sla/compliance_routes 同款 admin 令牌鉴权，避免普通用户把他人设备迁给自己。"""
+    token = (os.environ.get("FUGUOAI_ADMIN_TOKEN")
+             or os.environ.get("FUGUOAI_VOICE_ADMIN_TOKEN") or "").strip()
+    if not token:
+        return False
+    auth = request.headers.get("Authorization", "")
+    return auth.startswith("Bearer ") and auth[len("Bearer "):].strip() == token
+
+
+async def handle_transfer(request):
+    """POST /api/v1/devices/transfer  [admin token]
+
+    Body: {"device_id": "...", "to_user_id": "...", "from_user_id": "..."(可选校验)}
+    行为：
+    - admin 鉴权；设备存在且（给了 from_user_id 时）当前归属匹配；
+    - set_status(device_id, 原status, user_id=to_user_id) 改归属；
+    - 清除设备令牌（迁移后旧持有者的 device_token 立即失效）；
+    - 写审计日志（不记敏感内容，只记设备/双方 user/时间）。
+    不做用户存在性校验：user_id 由上游账号系统派生，本服务不持有用户表。
+    """
+    if not _is_admin(request):
+        return _add_cors(request, _err(401, "需要管理员令牌"))
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        return _add_cors(request, _err(400, "请求体应为 JSON 对象"))
+
+    device_id = str(payload.get("device_id") or "").strip()
+    to_uid = str(payload.get("to_user_id") or "").strip()
+    from_uid = str(payload.get("from_user_id") or "").strip()
+    if not device_id or not to_uid:
+        return _add_cors(request, _err(400, "需提供 device_id 与 to_user_id"))
+
+    binding = DeviceBindingStore()
+    # 大小写/形态归一化匹配存储 id（与解绑/删除一致），下游一律用精确存储 id
+    did = normalize_device_id(device_id)
+    owned = next(
+        (d for d in binding.list_all() if normalize_device_id(d.get("device_id", "")) == did),
+        None,
+    )
+    if not owned:
+        return _add_cors(request, _err(404, "设备不存在"))
+    if from_uid and owned.get("user_id") != from_uid:
+        return _add_cors(request, _err(409, "设备当前归属与 from_user_id 不符"))
+
+    exact_id = owned["device_id"]
+    old_uid = owned.get("user_id")
+    old_status = owned.get("status") or "active"
+    if old_uid == to_uid:
+        return _add_cors(request, web.json_response(
+            {"ok": True, "device_id": exact_id, "user_id": to_uid, "idempotent": True},
+            dumps=_dumps,
+        ))
+
+    binding.set_status(exact_id, old_status, user_id=to_uid)
+    binding.clear_device_token(exact_id)
+    logger.info(
+        f"[审计] 设备账号迁移: device={exact_id} from={old_uid} to={to_uid} "
+        f"time={time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(time.time() + 8 * 3600))} +08:00"
+    )
+    return _add_cors(request, web.json_response(
+        {"ok": True, "device_id": exact_id, "from_user_id": old_uid,
+         "to_user_id": to_uid, "status": old_status},
+        dumps=_dumps,
     ))
 
 

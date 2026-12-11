@@ -108,6 +108,17 @@ async def handleIotStatus(conn: "ConnectionHandler", states):
                     break
                 prop["value"] = incoming
                 logger.bind(tag=TAG).info(f"物联网状态更新: {key} , {pname} = {incoming}")
+                # 电量透传（合同附件一「可查看设备状态与电量」）：
+                # 固件若在 descriptors 里声明 battery 类属性并上报，落库供小程序设备列表读取。
+                # 未上报时 devices 接口返回 battery=None + battery_reported=false，绝不伪造。
+                try:
+                    if str(pname).strip().lower() in ("battery", "battery_level", "电量"):
+                        from fuguoai_core.utils.device_status_store import get_device_status_store
+                        did = getattr(conn, "device_id", None)
+                        if did:
+                            get_device_status_store().set_battery(did, incoming)
+                except Exception as e:  # 状态落库失败不影响 IoT 主流程
+                    logger.bind(tag=TAG).warning(f"电量状态落库失败(已忽略): {e}")
             break
         break
 
