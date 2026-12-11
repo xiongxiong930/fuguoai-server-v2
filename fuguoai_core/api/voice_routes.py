@@ -57,9 +57,13 @@ def _user_id(user):
 
 
 def _owned(device_id, user):
+    """按归一化 device_id 判断归属，避免大小写/冒号形态绕过隔离。"""
     uid = _user_id(user)
+    did = normalize_device_id(device_id)
+    if not uid or not did:
+        return False
     return any(
-        d.get("device_id") == device_id and d.get("user_id") == uid
+        d.get("user_id") == uid and normalize_device_id(d.get("device_id", "")) == did
         for d in DeviceBindingStore().list_all()
     )
 
@@ -96,6 +100,9 @@ async def handle_get_options(request):
     cfg = tts_truth.runtime_config()
     query = getattr(request, "query", {}) or {}
     device_id = normalize_device_id(query.get("device_id", ""))
+    # 多用户隔离 v1：device_id 只用于本人设备；陌生设备直接忽略，不泄露其音色配置。
+    if device_id and not _owned(device_id, user):
+        device_id = ""
     wanted = str(query.get("provider") or "").strip()
 
     # 可选服务商目录（真值：配置里存在的三家可出声后端）

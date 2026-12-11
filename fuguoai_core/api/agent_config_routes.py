@@ -215,6 +215,24 @@ def _user_id(user) -> str:
     return (user or {}).get("user_id") or (user or {}).get("openid")
 
 
+def _owned_device_id(binding, uid: str, raw_device_id: str):
+    """按归一化 device_id 查本人归属设备；找不到返回 None。
+
+    多用户隔离 v1：所有按 device_id 读写的用户态接口都必须先过这一层，
+    不能因为 URL 里换了大小写/冒号形态就绕过归属判断。
+    """
+    uid = str(uid or "").strip()
+    did = normalize_device_id(raw_device_id)
+    if not uid or not did:
+        return None
+    for d in binding.list_all():
+        if d.get("user_id") != uid:
+            continue
+        if normalize_device_id(d.get("device_id", "")) == did:
+            return d["device_id"]
+    return None
+
+
 async def handle_options(request):
     return _add_cors(request, web.Response(text=""))
 
@@ -246,8 +264,11 @@ async def handle_get(request):
     if isinstance(user, web.Response):
         return _add_cors(request, user)
 
-    device_id = normalize_device_id(request.match_info.get("device_id"))
-    return _add_cors(request, web.json_response(_effective(device_id), dumps=_dumps))
+    raw_device_id = request.match_info.get("device_id")
+    owned_id = _owned_device_id(DeviceBindingStore(), _user_id(user), raw_device_id)
+    if not owned_id:
+        return _add_cors(request, _err(404, "未找到该设备或无权限"))
+    return _add_cors(request, web.json_response(_effective(normalize_device_id(owned_id)), dumps=_dumps))
 
 
 async def handle_put(request):
@@ -258,9 +279,10 @@ async def handle_put(request):
     device_id = normalize_device_id(request.match_info.get("device_id"))
 
     binding = DeviceBindingStore()
-    _owned = next((d for d in binding.list_all() if d.get("device_id") == device_id), None)
-    if not _owned or _owned.get("user_id") != _user_id(user):
-        return _add_cors(request, _err(403, "无权限操作该设备"))
+    owned_id = _owned_device_id(binding, _user_id(user), device_id)
+    if not owned_id:
+        return _add_cors(request, _err(404, "未找到该设备或无权限"))
+    device_id = normalize_device_id(owned_id)
 
     try:
         payload = await request.json()
@@ -309,9 +331,10 @@ async def handle_delete(request):
     device_id = normalize_device_id(request.match_info.get("device_id"))
 
     binding = DeviceBindingStore()
-    _owned = next((d for d in binding.list_all() if d.get("device_id") == device_id), None)
-    if not _owned or _owned.get("user_id") != _user_id(user):
-        return _add_cors(request, _err(403, "无权限操作该设备"))
+    owned_id = _owned_device_id(binding, _user_id(user), device_id)
+    if not owned_id:
+        return _add_cors(request, _err(404, "未找到该设备或无权限"))
+    device_id = normalize_device_id(owned_id)
 
     get_agent_config_store().delete_config(device_id)
     hot = _trigger_hot_reload(device_id)
