@@ -55,8 +55,23 @@ def _tts_params(provider: str, speed, volume) -> dict:
     return out
 
 
-def _merge_prompt(config: dict, row: dict) -> None:
-    """把 tone/dialect 风格与设备专属 prompt 拼接进 config["prompt"]。"""
+_TTS_CAPABILITY_MARKER = "# 语音能力"
+
+
+def _tts_capability_note(provider: str) -> str:
+    """把当前 provider 的真实音色边界写进 prompt，防止 LLM 凭旧工具描述乱列方言。"""
+    if provider != "TencentTTS":
+        return ""
+    return (
+        "\n\n# 语音能力\n"
+        "当前设备使用腾讯云音色，不支持四川话、东北话、广东话等方言切换。"
+        "可切换音色：云小团、云大围、云嘉和、云小璇、云雅琴、云小朵、云小洋、云晓芙、男生、女生。"
+        "用户问「有什么方言 / 能换什么声音」时，只按这条回答，绝不列举阿里云方言。"
+    )
+
+
+def _merge_prompt(config: dict, row: dict, provider: str = "") -> None:
+    """把 tone/dialect 风格、provider 音色边界与设备专属 prompt 拼进 config["prompt"]。"""
     tone = row.get("tone")
     dialect = row.get("dialect")
     style_bits = []
@@ -70,6 +85,10 @@ def _merge_prompt(config: dict, row: dict) -> None:
         config["prompt"] = base_prompt + style_note
     elif row.get("prompt"):
         config["prompt"] = row["prompt"]
+
+    note = _tts_capability_note(provider)
+    if note and _TTS_CAPABILITY_MARKER not in (config.get("prompt") or ""):
+        config["prompt"] = (config.get("prompt") or "") + note
 
 
 def _merge_tts(config: dict, row: dict, provider: str) -> None:
@@ -114,9 +133,8 @@ def apply_device_overlay(config: dict, device_id: str) -> dict:
         if not row:
             return config
 
-        _merge_prompt(config, row)
-
         provider = row.get("tts_provider") or (config.get("selected_module") or {}).get("TTS")
+        _merge_prompt(config, row, provider)
         _merge_tts(config, row, provider)
         _merge_wakeup(config, row)
 

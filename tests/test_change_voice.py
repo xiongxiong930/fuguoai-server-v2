@@ -49,6 +49,35 @@ def test_resolve_tencent_voice_returns_int():
     assert vid == 402000 and isinstance(vid, int)
 
 
+def test_tencent_rejects_dialect_with_provider_hint():
+    """腾讯租户不再提示方言名，只列腾讯可用音色。"""
+    vid, reason = cv.resolve_voice("换成四川话", "TencentTTS")
+    assert vid == ""
+    assert "腾讯云" in reason and "方言" in reason and "四川话" in reason
+    assert "云小朵" in reason and "方言名或音色名" not in reason
+    vid, reason = cv.resolve_voice("云小阳", "TencentTTS")
+    assert vid == "" and "云小朵" in reason and "方言名或音色名" not in reason
+
+
+def test_overlay_tencent_prompt_has_no_dialect_promise(monkeypatch):
+    """设备 overlay 给腾讯租户写清音色边界，LLM 不再凭工具描述列方言。"""
+    from fuguoai_core.utils.agent_config_overlay import apply_device_overlay
+
+    class _Store:
+        def get_config(self, device_id):
+            return {"tts_provider": "TencentTTS", "prompt": "我是和和"}
+
+    monkeypatch.setattr(
+        "fuguoai_core.utils.agent_config_overlay.get_agent_config_store",
+        lambda: _Store(),
+    )
+    cfg = {"selected_module": {"TTS": "TencentTTS"}, "prompt": "base"}
+    out = apply_device_overlay(cfg, "dev1")
+    assert "腾讯云音色" in out["prompt"]
+    assert "不支持四川话" in out["prompt"]
+    assert "云小朵" in out["prompt"]
+
+
 def test_change_voice_tencent_keeps_provider(monkeypatch):
     """腾讯租户口头换音色：不静默切到阿里云，voice 保持数字 int。"""
     saved = {}
@@ -219,7 +248,7 @@ def test_config_reload_voice_type_change_applies(monkeypatch):
             return {"tts_provider": "TencentTTS", "voice": 402000}
 
     monkeypatch.setattr(
-        "fuguoai_core.utils.agent_config_store.get_agent_config_store",
+        "fuguoai_core.utils.agent_config_overlay.get_agent_config_store",
         lambda: _Store(),
     )
 

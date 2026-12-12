@@ -184,7 +184,19 @@ def resolve_voice(text: str, provider: str = "AliyunTTS") -> Tuple[str, str]:
         vid = alias[normalized]
         return _out(vid), id_to_label.get(vid, normalized)
 
-    # 3) 不支持的方言：解释性拒绝，不静音
+    # 3) 腾讯设备：明确告知不支持方言切换，并给出本 provider 的真实候选。
+    if provider == "TencentTTS":
+        hint = (
+            "可以说云小团、云大围、云嘉和、云小璇、云雅琴、云小朵、云小洋、"
+            "云晓芙、男生、女生"
+        )
+        tencent_dialects = _DIALECT_TO_VOICE.keys() | {"北京话", "天津话", "武汉话", "上海话"}
+        for d in tencent_dialects:
+            if d in normalized:
+                return "", "当前设备使用腾讯云音色，不支持「%s」方言切换；%s" % (d, hint)
+        return "", "没有找到「%s」这个音色，%s" % (raw, hint)
+
+    # 4) 阿里云设备：不支持的方言解释性拒绝，不静音
     for d in _UNSUPPORTED_DIALECTS:
         if d in normalized:
             return "", "暂时没有%s，我可以换成四川话、东北话或广东话" % d
@@ -236,10 +248,9 @@ change_voice_function_desc = {
         "name": "change_voice",
         "description": (
             "当用户要求更换说话声音、音色或方言时调用，例如「换成四川话」「用东北话」"
-            "「换个女声」「用琴琴」。只在设备当前服务商内选音色：阿里云可说方言"
-            "（四川话/东北话/广东话(粤语)/陕西话/山东话/湖南话/河南话/安徽话）"
-            "与琴琴/欢欢/虎虎等；腾讯云可说云小团/云晓芙/云大围/云小璇/云雅琴/云小洋、"
-            "男生/女生。切换后永久生效，直到用户再次更换。"
+            "「换个女声」「用琴琴」。只在设备当前服务商内选音色；"
+            "音色或方言是否可用由工具按设备配置校验，不要凭记忆列举方言或未确认音色，"
+            "按工具返回的话术回答。切换后永久生效，直到用户再次更换。"
         ),
         "parameters": {
             "type": "object",

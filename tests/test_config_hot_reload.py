@@ -123,17 +123,17 @@ def test_provider_switch_requires_reconnect():
     print("PASS provider_switch_requires_reconnect")
 
 
-def test_voice_type_mismatch_requires_reconnect():
-    # 基线 voice 是字符串（Edge 风格），overlay 给数字 → 不能原地赋值，标记需重连
+def test_voice_type_mismatch_hot_applies():
+    # 基线 voice 是字符串（Edge 风格），overlay 给数字 → 按 provider 归一化后原地热切
     conn = _make_conn(voice="zh-CN-XiaoxiaoNeural", selected="TencentTTS")
     conn.tts.voice = "zh-CN-XiaoxiaoNeural"
     with patch("fuguoai_core.utils.agent_config_overlay.apply_device_overlay",
                _overlay_voice(1005)):
         r = conn.request_config_reload()
-    assert r["hot_reload"] is False
-    assert r["reconnect_required"] is True
-    assert conn.tts.voice == "zh-CN-XiaoxiaoNeural", "类型不匹配不应原地改 voice"
-    print("PASS voice_type_mismatch_requires_reconnect")
+    assert r["hot_reload"] is True
+    assert r["reconnect_required"] is False
+    assert conn.tts.voice == 1005, "腾讯 VoiceType 必须归一化为 int 并原地生效"
+    print("PASS voice_type_mismatch_hot_applies")
 
 
 def test_no_device_id_skips():
