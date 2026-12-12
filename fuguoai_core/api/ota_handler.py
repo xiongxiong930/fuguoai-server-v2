@@ -118,7 +118,21 @@ class OTAHandler(BaseHandler):
         except Exception as exc:  # noqa: BLE001
             self.logger.bind(tag=LOG).error(f"刷新固件缓存失败: {exc}")
 
-    def _websocket_address(self, local_ip: str, port: int) -> str:
+    def _websocket_address(self, local_ip: str, port: int, device_id: str = "") -> str:
+        # 双活归属分流：affinity 开启时，按设备归属返回对应节点的 WS 地址。
+        # 设备只在启动/重连时拉 OTA，因此这是「新连接按容量落节点、已有连接不动」
+        # 的最小改动落点，固件零改动。affinity 未开启或解析失败时回退原逻辑。
+        if device_id:
+            try:
+                from fuguoai_core.utils.device_affinity import ws_url_for
+
+                routed = ws_url_for(device_id)
+                if routed:
+                    return routed
+            except Exception as exc:  # noqa: BLE001
+                self.logger.bind(tag=LOG).warning(
+                    f"affinity ws 解析失败，回退原地址: device={device_id} err={exc}"
+                )
         server = self.config.get("server", {})
         configured = server.get("websocket", "")
         if configured and "你的" not in configured:
@@ -168,7 +182,10 @@ class OTAHandler(BaseHandler):
         if self.auth_enabled:
             if not self.allowed_devices or device_id in self.allowed_devices:
                 token = self.auth.generate_token(client_id, device_id)
-        return {"url": self._websocket_address(get_local_ip(), port), "token": token}
+        return {
+            "url": self._websocket_address(get_local_ip(), port, device_id=device_id),
+            "token": token,
+        }
 
     def _extract_model_and_version(self, headers, body: dict):
         server = self.config.get("server", {})
@@ -228,6 +245,14 @@ class OTAHandler(BaseHandler):
             server = self.config.get("server", {})
 
             cache_key = f"{device_id}|{model}|{version}"
+            # affinity 开启时，把归属节点纳入缓存键：归属迁移/重分配后地址立即生效，
+            # 不会在 60s 内继续下发旧节点地址。关闭时键不变，零行为变化。
+            try:
+                from fuguoai_core.utils.device_affinity import enabled as _aff_enabled, resolve as _aff_resolve
+                if _aff_enabled():
+                    cache_key += "|aff:" + str(_aff_resolve(device_id) or "none")
+            except Exception:
+                pass
             now = time.time()
             hit = self._response_cache.get(cache_key)
             if hit and (now - hit[0]) < self._response_cache_ttl:
