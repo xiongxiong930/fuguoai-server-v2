@@ -66,6 +66,7 @@ def main():
         "max_active_sessions": n.get("max_active_sessions", 50),
         "reachable": True,
     }
+    aff._local_capacity = aff._capacity_of
 
     node = aff.assign("D1", "test_first")
     check("选最空节点 node-b", node and node["node_id"] == "node-b", str(node))
@@ -79,17 +80,22 @@ def main():
     check("resolve 命中", aff.resolve("D1") == "node-b")
 
     # 4) 全部满载/不可达 → 回退本地 node-a
-    aff._capacity_of = lambda n: {"accepting": False, "active_sessions": 99,
-                                  "max_active_sessions": 100, "reachable": False}
+    _dead = lambda n: {"accepting": False, "active_sessions": 99,
+                       "max_active_sessions": 100, "reachable": False}
+    aff._capacity_of = _dead
+    aff._local_capacity = _dead
     node3 = aff.assign("D2", "test_fallback")
     check("全失败回退本地", node3 and node3["node_id"] == "node-a", str(node3))
 
     # 5) TTL 过期可重分配
-    aff._capacity_of = lambda n: {
-        "accepting": n.get("accepting", True),
-        "active_sessions": n.get("active_sessions", 0),
-        "max_active_sessions": n.get("max_active_sessions", 50), "reachable": True,
-    }
+    def _cap(n):
+        return {
+            "accepting": n.get("accepting", True),
+            "active_sessions": n.get("active_sessions", 0),
+            "max_active_sessions": n.get("max_active_sessions", 50), "reachable": True,
+        }
+    aff._capacity_of = _cap
+    aff._local_capacity = _cap
     aff._conn().execute(
         "UPDATE device_node_affinity SET updated_at=? WHERE device_id='D1'",
         (aff._now_ms() - 90000 * 1000,),

@@ -189,17 +189,58 @@ def _capacity_of(node: dict) -> dict:
         return default
 
 
+def _local_capacity(node: dict) -> dict:
+    """本地节点容量：直接读进程内 METRICS / 熔断器，不经 HTTP 自请求。
+
+    在 OTA 请求处理线程里同步 GET 本机 /capacity，会与自身 HTTP server 抢
+    worker；并发高时自请求超时 → 本地被误判 unreachable → 新设备全被分到对端。
+    这里用与 /capacity 完全相同的判据，就地读取，杜绝该死锁。
+    """
+    active = 0.0
+    try:
+        from fuguoai_core.utils.metrics import METRICS
+
+        gauges = METRICS.snapshot_gauges()
+        for val in gauges.get("fuguoai_ws_connections_active", {}).values():
+            active += float(val)
+    except Exception:
+        active = 0.0
+    any_open = False
+    try:
+        from fuguoai_core.utils.circuit_breaker import all_breakers
+
+        any_open = any(
+            cb.snapshot().get("state") == "open" for cb in all_breakers()
+        )
+    except Exception:
+        pass
+    cap_cfg = _cfg().get("capacity") or {}
+    try:
+        max_active = int(cap_cfg.get("max_active_sessions", 80))
+    except (TypeError, ValueError):
+        max_active = 80
+    return {
+        "accepting": (not any_open) and int(active) < max_active,
+        "active_sessions": int(active),
+        "max_active_sessions": max_active,
+        "reachable": True,
+    }
+
+
 def capacity_snapshot() -> List[dict]:
     """返回所有配置节点的容量快照（含本地），用于决策与观测。"""
     cfg = _affinity_cfg()
     nodes = cfg.get("nodes") or []
+    local = local_node_id()
     out: List[dict] = []
     for n in nodes:
         if not isinstance(n, dict):
             continue
-        snap = _capacity_of(n)
+        nid = str(n.get("node_id") or "")
+        # 本地节点用进程内读数，对端才走 HTTP；避免自请求超时误判。
+        snap = _local_capacity(n) if nid == local else _capacity_of(n)
         out.append({
-            "node_id": str(n.get("node_id") or snap.get("node_id") or ""),
+            "node_id": nid or str(snap.get("node_id") or ""),
             "ws_url": str(n.get("ws_url") or ""),
             "accepting": bool(snap.get("accepting", False)),
             "active_sessions": int(snap.get("active_sessions", 0) or 0),
