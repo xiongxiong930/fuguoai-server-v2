@@ -112,6 +112,51 @@ class SimpleHttpServer:
             body, status=200, dumps=lambda o: json.dumps(o, ensure_ascii=False)
         )
 
+    async def handle_capacity(self, request):
+        """容量健康端点：入口网关据此把【新连接】分到未满载的后端。
+
+        200 = 可接新连接；503 = 满载 / 熔断开路，网关暂停向本后端分发。
+        判据用活跃 WS 连接数（近似同时说话路数，一根连接≈一个交互中的设备）
+        加熔断器状态。阈值取 config.capacity.max_active_sessions，默认 80
+        （2 核实测 80~100 路同时说话即临界）。
+
+        注意：多 worker 模式下 METRICS 为进程内计数，/capacity 只反映本进程；
+        当前生产为单进程容器，先按此实现。跨进程聚合留给后续 worker 化改造。
+        """
+        circuits = [cb.snapshot() for cb in all_breakers()]
+        any_open = any(c.get("state") == "open" for c in circuits)
+        gauges = METRICS.snapshot_gauges()
+        active = 0.0
+        for val in gauges.get("fuguoai_ws_connections_active", {}).values():
+            active += float(val)
+        cap_cfg = (get_config() or {}).get("capacity") or {}
+        try:
+            max_active = int(cap_cfg.get("max_active_sessions", 80))
+        except (TypeError, ValueError):
+            max_active = 80
+        active_i = int(active)
+        overloaded = active_i >= max_active
+        accepting = (not any_open) and (not overloaded)
+        if overloaded:
+            reason = "overloaded"
+        elif any_open:
+            reason = "circuit_open"
+        else:
+            reason = "ok"
+        body = {
+            "accepting": accepting,
+            "active_sessions": active_i,
+            "max_active_sessions": max_active,
+            "circuits_open": any_open,
+            "reason": reason,
+            "timestamp": int(time.time()),
+        }
+        return web.json_response(
+            body,
+            status=200 if accepting else 503,
+            dumps=lambda o: json.dumps(o, ensure_ascii=False),
+        )
+
     # ====================== V5 · /admin 运营面板 ======================
     async def handle_admin(self, request):
         """运营面板主页（静态 HTML，前端 fetch /admin/summary 渲染）。"""
@@ -550,6 +595,7 @@ class SimpleHttpServer:
                         # V3 可观测性：Prometheus 指标 + 健康检查
                         web.get("/metrics", self.handle_metrics),
                         web.get("/healthz", self.handle_healthz),
+                        web.get("/capacity", self.handle_capacity),
                         # V5 运营面板与配置热加载
                         web.get("/admin", self.handle_admin),
                         web.get("/admin/summary", self.handle_admin_summary),
