@@ -100,6 +100,9 @@ class TTSProviderBase(ABC):
         self.tts_audio_first_sentence = True
         # 句内预刷新窗口：长句/无标点长串超该字数即提前合成前一段，削首包延迟。
         self.tts_segment_max_chars = int(config.get("tts_segment_max_chars", 45))
+        # 非首句短句合并窗口：按标点切分后不足该字数时继续累积，避免每个短句
+        # 各自合成一段、播完才合成下一段造成 0.3~10s 段间空档。0=保留旧行为。
+        self.tts_segment_min_chars = int(config.get("tts_segment_min_chars", 0))
         # TTS 熔断器：连续失败 8 次开路，30s 后半开探测；开路时段快速失败避免打宕机后端。
         self._tts_breaker = get_breaker(
             "tts", failure_threshold=8, recovery_timeout=30.0, half_open_max_calls=1
@@ -946,6 +949,14 @@ class TTSProviderBase(ABC):
     def _get_segment_text(self):
         full_text = self._joined_full_text()
         current_text = full_text[self.processed_chars :]
+        stripped_current = current_text.strip()
+        if stripped_current and all(
+            ch in _SYMBOL_CHARS or ch.isspace() for ch in stripped_current
+        ):
+            # 纯标点块：无论是否开启短句合并，都标记已处理并返回空串，
+            # 交给调用方 continue，避免合并窗口把它当成"等待更多文本"。
+            self.processed_chars += len(current_text)
+            return ""
         last_punct_pos = -1
 
         # 首句切分（杠杆 A）：开启 first_comma_boundary 时优先在第一个弱边界提前 flush；
@@ -972,12 +983,42 @@ class TTSProviderBase(ABC):
                 if self.is_first_sentence
                 else self.punctuations
             )
-            for punct in punct_set:
-                pos = current_text.rfind(punct)
-                if (pos != -1 and last_punct_pos == -1) or (
-                    pos != -1 and pos < last_punct_pos
-                ):
-                    last_punct_pos = pos
+            min_seg = getattr(self, "tts_segment_min_chars", 0)
+            if self.is_first_sentence or min_seg <= 0:
+                # 旧行为：首句或关闭合并时，取最后一个强边界立即 flush。
+                for punct in punct_set:
+                    pos = current_text.rfind(punct)
+                    if (pos != -1 and last_punct_pos == -1) or (
+                        pos != -1 and pos < last_punct_pos
+                    ):
+                        last_punct_pos = pos
+            else:
+                # 非首句短句合并：不足 min_seg 的标点不 flush，继续累积；
+                # 取第一个达标边界，优先不越过预刷新窗口。
+                positions = []
+                for punct in punct_set:
+                    start = 0
+                    while True:
+                        pos = current_text.find(punct, start)
+                        if pos == -1:
+                            break
+                        positions.append(pos)
+                        start = pos + 1
+                positions.sort()
+                for pos in positions:
+                    if pos + 1 < min_seg:
+                        continue
+                    if pos + 1 <= self.tts_segment_max_chars:
+                        last_punct_pos = pos
+                    else:
+                        within = [
+                            p
+                            for p in positions
+                            if p + 1 <= self.tts_segment_max_chars
+                        ]
+                        if within:
+                            last_punct_pos = within[-1]
+                    break
 
         if last_punct_pos != -1:
             raw_seg = current_text[: last_punct_pos + 1]

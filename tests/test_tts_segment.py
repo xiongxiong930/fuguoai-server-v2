@@ -20,10 +20,11 @@ TTS 断句回归测试（P0-2，部署前必跑）
     python3 test_tts_segment.py
 退出码非 0 即存在断句契约破坏，禁止部署。
 """
+import os
 import sys
 import time
 
-sys.path.insert(0, "/opt/fuguoai-server")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fuguoai_core.providers.tts.base import TTSProviderBase
 
@@ -43,6 +44,8 @@ def make_provider():
     p.is_first_sentence = True
     p.tts_stop_request = False
     p.tts_segment_max_chars = 45
+    # 旧契约锁定用：关闭短句合并，保持历史断句行为不变。
+    p.tts_segment_min_chars = 0
     return p
 
 
@@ -188,6 +191,61 @@ def test_first_comma_boundary_disabled_uses_period():
     )
 
 
+def test_short_sentences_merge_when_min_chars_set():
+    """非首句短句合并：不足 min_seg 的标点不 flush，达标后一次吐出。"""
+    p = make_provider()
+    p.tts_segment_min_chars = 12
+    feed(p, "开头。")
+    s1 = p._get_segment_text()
+    check("首句仍按旧逻辑立即 flush", s1 == "开头", f"实际 {s1!r}")
+    feed(p, "甲句短。乙句短。丙句短。")
+    s2 = p._get_segment_text()
+    check(
+        "三个短句合并成一段(消除段间空档)",
+        s2 == "甲句短。乙句短。丙句短",
+        f"实际 {s2!r}",
+    )
+    s3 = p._get_segment_text()
+    check("合并后缓冲抽干返回 None", s3 is None, f"实际 {s3!r}")
+
+
+def test_merge_respects_max_window():
+    """合并边界越过预刷新窗口时，退回窗口内最后一个强边界。"""
+    p = make_provider()
+    p.tts_segment_min_chars = 30
+    p.tts_segment_max_chars = 12
+    feed(p, "开头。")
+    p._get_segment_text()
+    feed(p, "甲。乙。丙。丁。戊。己。庚。辛。")
+    r = p._get_segment_text()
+    check(
+        "合并段不超 max 窗口且取窗口内末边界",
+        r is not None and len(r) <= 12,
+        f"实际 {r!r} len={len(r) if r else 0}",
+    )
+
+
+def test_stop_request_flushes_short_tail_even_with_min_chars():
+    """末句即使不足 min_seg，stop 时也必须 flush，不能丢尾。"""
+    p = make_provider()
+    p.tts_segment_min_chars = 30
+    feed(p, "开头。")
+    p._get_segment_text()
+    feed(p, "收尾短句。")
+    p.tts_stop_request = True
+    r = p._get_segment_text()
+    check("stop 时短尾句 flush", r == "收尾短句。", f"实际 {r!r}")
+
+
+def test_pure_punct_still_empty_with_min_chars():
+    """开启短句合并后，纯标点块仍返回空串而非等待。"""
+    p = make_provider()
+    p.tts_segment_min_chars = 30
+    feed(p, "？")
+    r = p._get_segment_text()
+    check("合并开启时纯标点仍返回空串", r == "", f"实际 {r!r}")
+
+
 def main():
     test_pure_punct_returns_empty_not_none()
     test_pure_punct_in_delim_set_returns_empty()
@@ -200,6 +258,10 @@ def main():
     test_first_sentence_comma_boundary_flushes_early()
     test_first_sentence_short_comma_waits_for_period()
     test_first_comma_boundary_disabled_uses_period()
+    test_short_sentences_merge_when_min_chars_set()
+    test_merge_respects_max_window()
+    test_stop_request_flushes_short_tail_even_with_min_chars()
+    test_pure_punct_still_empty_with_min_chars()
 
     failed = [r for r in _results if not r[1]]
     print()
