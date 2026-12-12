@@ -104,6 +104,23 @@ class TTSProvider(TTSProviderBase):
             )
             return TTSProvider.DEFAULT_VOICE
 
+    def _voice_type(self):
+        """请求体 VoiceType 防御：必须是 int64。
+
+        任何路径（音色热切 / 重连 overlay 注入）若把阿里云字符串音色写进
+        self.voice，腾讯云会报 InvalidParameter(VoiceType 应为 int64) 致整句静音。
+        此处兜底归一：非数字一律回落默认数字音色，绝不把字符串送进 API。
+        """
+        v = self.voice
+        if isinstance(v, bool):
+            return TTSProvider.DEFAULT_VOICE
+        if isinstance(v, int):
+            return v
+        try:
+            return int(str(v).strip())
+        except (TypeError, ValueError):
+            return TTSProvider.DEFAULT_VOICE
+
     def _resolve_sample_rate(self):
         """超自然大模型系列支持 24k，标准/精品仅 8k/16k。
 
@@ -192,7 +209,7 @@ class TTSProvider(TTSProviderBase):
         payload = {
             "Text": text,
             "SessionId": str(uuid.uuid4()),
-            "VoiceType": self.voice,
+            "VoiceType": self._voice_type(),
             "Codec": self.audio_file_type,
             "Volume": self.volume,
             # speed=None → 实例默认（含 config/ttsRate 链）；显式传值（含 0.0）
@@ -389,7 +406,7 @@ class TTSProvider(TTSProviderBase):
             "Timestamp": int(time.time()),
             "Expired": int(time.time()) + 86400,
             "SessionId": sid,
-            "VoiceType": self.voice,
+            "VoiceType": self._voice_type(),
             "SampleRate": self._resolve_sample_rate(),
             "Codec": "pcm",
             "Speed": resolved_speed,

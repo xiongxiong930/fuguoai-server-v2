@@ -71,9 +71,44 @@ _EXTRA_ALIASES: Dict[str, str] = {
 # 明确不支持、容易被用户点名的方言 → 给用户一个解释性话术，而非静默失败
 _UNSUPPORTED_DIALECTS = ("武汉话", "湖北话", "天津话", "上海话", "南京话", "北京话")
 
+# 腾讯音色口语别名：腾讯 VoiceType 必须是数字，且交付版租户限定腾讯。
+# 这里只做「明确能对应」的映射，不猜方言，避免口头切到错误音色。
+_TENCENT_EXTRA_ALIASES: Dict[str, str] = {
+    "云小团": "402001",
+    "云晓芙": "402000",
+    "云大围": "402002",
+    "云小璇": "403013",
+    "云雅琴": "403005",
+    "云小洋": "403008",
+    "男生": "402002",
+    "男声": "402002",
+    "女生": "402001",
+    "女声": "402001",
+    "推荐": "402001",
+}
 
-def _build_voice_catalog() -> Tuple[Dict[str, str], Dict[str, str]]:
-    """(低名 voice id → 展示名, 中文别名 → voice id)，从唯一真源构建。"""
+
+def _build_voice_catalog(provider: str = "AliyunTTS") -> Tuple[Dict[str, str], Dict[str, str]]:
+    """(低名 voice id → 展示名, 中文别名 → voice id)，按 provider 从真源构建。"""
+    if provider == "TencentTTS":
+        try:
+            from fuguoai_core.utils.tts_truth import provider_voices
+
+            pairs = provider_voices("TencentTTS")
+        except Exception:  # noqa: BLE001
+            return {}, {}
+        by_id: Dict[str, str] = {}
+        alias: Dict[str, str] = {}
+        for vid, label in pairs:
+            vid = str(vid).strip()
+            by_id[vid.lower()] = label
+            # label 形如「云小团（女·温柔甜美）★推荐」→ 取括号前首段作别名
+            short = re.split(r"[（(]", label, maxsplit=1)[0].strip()
+            if short and short not in alias:
+                alias[short] = vid
+        alias.update(_TENCENT_EXTRA_ALIASES)
+        return by_id, alias
+
     try:
         from fuguoai_core.utils.aliyun_voices import VOICES
     except Exception:  # noqa: BLE001
@@ -92,8 +127,11 @@ def _build_voice_catalog() -> Tuple[Dict[str, str], Dict[str, str]]:
     return by_id, alias
 
 
-def resolve_voice(text: str) -> Tuple[str, str]:
-    """把中文说法解析为 (voice_id, 展示名)；无法解析返回 ("", 原因)。"""
+def resolve_voice(text: str, provider: str = "AliyunTTS") -> Tuple[str, str]:
+    """把中文说法解析为 (voice_id, 展示名)；无法解析返回 ("", 原因)。
+
+    provider=TencentTTS 时只返回数字音色（且为 int），防止字符串别名污染 VoiceType。
+    """
     raw = (text or "").strip()
     if not raw:
         return "", "没有听清想换成什么声音"
@@ -110,16 +148,26 @@ def resolve_voice(text: str) -> Tuple[str, str]:
             normalized = normalized[:-len(suffix)].strip()
             break
 
-    by_id, alias = _build_voice_catalog()
+    by_id, alias = _build_voice_catalog(provider)
     # voice id → 展示名（label 首段），用于回话
     id_to_label: Dict[str, str] = {}
     for vid, label in by_id.items():
-        id_to_label[vid] = label.split("·", 1)[0].strip() or label
+        id_to_label[vid] = re.split(r"[（(·]", label, maxsplit=1)[0].strip() or label
     # 别名仅作兜底（catalog 没覆盖到的），避免「普通话」覆盖「琴琴」
-    for alias_name, vid in _EXTRA_ALIASES.items():
+    extra_aliases = _TENCENT_EXTRA_ALIASES if provider == "TencentTTS" else _EXTRA_ALIASES
+    for alias_name, vid in extra_aliases.items():
         id_to_label.setdefault(vid, alias_name)
-    for dialect, vid in _DIALECT_TO_VOICE.items():
-        id_to_label.setdefault(vid, dialect)
+    if provider != "TencentTTS":
+        for dialect, vid in _DIALECT_TO_VOICE.items():
+            id_to_label.setdefault(vid, dialect)
+
+    def _out(vid):
+        # 腾讯 VoiceType 必须是 int；把 "402001" 字符串在这里就归一化。
+        if provider == "TencentTTS":
+            s = str(vid).strip()
+            if s.isdigit():
+                return int(s)
+        return vid
 
     # 1) 直接传 voice id（含 @方言）
     if normalized in by_id or normalized.split("@", 1)[0] in by_id:
@@ -129,12 +177,12 @@ def resolve_voice(text: str) -> Tuple[str, str]:
             label = alias.get(vid, "%s·%s" % (id_to_label.get(base, base), vid.split("@", 1)[1]))
         else:
             label = id_to_label.get(vid, by_id.get(base, base))
-        return vid, label
+        return _out(vid), label
 
     # 2) 中文别名 / 方言：用户说的名字本身就是最好的展示名
     if normalized in alias:
         vid = alias[normalized]
-        return vid, id_to_label.get(vid, normalized)
+        return _out(vid), id_to_label.get(vid, normalized)
 
     # 3) 不支持的方言：解释性拒绝，不静音
     for d in _UNSUPPORTED_DIALECTS:
@@ -188,9 +236,10 @@ change_voice_function_desc = {
         "name": "change_voice",
         "description": (
             "当用户要求更换说话声音、音色或方言时调用，例如「换成四川话」「用东北话」"
-            "「换个女声」「用琴琴」。可选方言：四川话/东北话/广东话(粤语)/陕西话/"
-            "山东话/湖南话/河南话/安徽话；可选音色：琴琴/欢欢/老姨/文文/洋洋/虎虎/"
-            "老铁/陕哥。切换后永久生效，直到用户再次更换。"
+            "「换个女声」「用琴琴」。只在设备当前服务商内选音色：阿里云可说方言"
+            "（四川话/东北话/广东话(粤语)/陕西话/山东话/湖南话/河南话/安徽话）"
+            "与琴琴/欢欢/虎虎等；腾讯云可说云小团/云晓芙/云大围/云小璇/云雅琴/云小洋、"
+            "男生/女生。切换后永久生效，直到用户再次更换。"
         ),
         "parameters": {
             "type": "object",
@@ -206,17 +255,40 @@ change_voice_function_desc = {
 }
 
 
+def _current_provider(conn: "ConnectionHandler", device_id: str) -> str:
+    """取设备当前生效的 TTS provider：口头切音色只在当前 provider 内选音色。
+
+    绝不因为一句「换成虎虎」就把腾讯租户静默切到阿里云；交付版只允许腾讯。
+    """
+    cfg = getattr(conn, "config", {}) or {}
+    sel = ""
+    if isinstance(cfg, dict):
+        sel = ((cfg.get("selected_module") or {}).get("TTS") or "")
+    if sel and str(sel).lower() != "router":
+        return str(sel)
+    try:
+        from fuguoai_core.utils.agent_config_store import get_agent_config_store
+
+        row = get_agent_config_store().get_config(device_id)
+        if row and row.get("tts_provider"):
+            return str(row["tts_provider"])
+    except Exception:  # noqa: BLE001
+        pass
+    return "AliyunTTS"
+
+
 @register_function("change_voice", change_voice_function_desc, ToolType.SYSTEM_CTL)
 def change_voice(conn: "ConnectionHandler", voice_name: str = ""):
-    """按 LLM 指令切换设备音色：原地更新 + 持久化。"""
-    voice_id, label = resolve_voice(voice_name)
+    """按 LLM 指令切换设备音色：原地更新 + 持久化（保持当前服务商）。"""
+    device_id = getattr(conn, "device_id", "") or ""
+    provider = _current_provider(conn, device_id)
+    voice_id, label = resolve_voice(voice_name, provider)
     if not voice_id:
         logger.bind(tag=TAG).info(f"音色切换被拒: input={voice_name!r} reason={label}")
         return ActionResponse(
             action=Action.RESPONSE, result="音色切换失败", response=label
         )
 
-    device_id = getattr(conn, "device_id", "") or ""
     # 1) 原地更新真正发声的 TTS 实例。
     #    生产是 router 模式：conn.tts 是路由器，本身没有 voice 属性，
     #    真正合成的是它的子后端（router.backends["aliyun"]）。
@@ -225,28 +297,47 @@ def change_voice(conn: "ConnectionHandler", voice_name: str = ""):
     changed = False
     tts_inst = getattr(conn, "tts", None)
 
-    def _apply(obj):
+    def _apply(obj, numeric_only=False):
         nonlocal changed
         if obj is None or not hasattr(obj, "voice"):
             return
         old = getattr(obj, "voice")
-        if str(old) != str(voice_id):
-            obj.voice = voice_id
+        target = voice_id
+        if numeric_only:
+            # 腾讯兜底 VoiceType 必须是 int64。阿里云字符串音色
+            # (longanhuan_v3@四川话)写进去后，一旦主用返回空音频转兜底，
+            # 腾讯云报 InvalidParameter(VoiceType 应为 int64) → 整句静音。
+            # 非数字音色一律不写兜底，保留其原有合法数字音色。
+            s = str(voice_id).strip()
+            if not (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+                return
+            target = int(s)
+        if isinstance(target, int):
+            # 数字音色：必须是真 int（旧值可能是 "1005" 字符串，需纠正类型）
+            if old != target:
+                obj.voice = target
+                changed = True
+                logger.bind(tag=TAG).info(
+                    f"音色热切: device={device_id} {type(obj).__name__} {old}→{target}"
+                )
+        elif str(old) != str(target):
+            obj.voice = target
             changed = True
             logger.bind(tag=TAG).info(
-                f"音色热切: device={device_id} {type(obj).__name__} {old}→{voice_id}"
+                f"音色热切: device={device_id} {type(obj).__name__} {old}→{target}"
             )
 
     if tts_inst is not None:
         _apply(tts_inst)
-        # router：子后端各自持有 voice，逐一同步；兜底也同步避免主/兜底打架
+        # router：子后端各自持有 voice，逐一同步；兜底只收数字音色，
+        # 避免主用(string 音色)偶发空音频转兜底时整句静音。
         backends = getattr(tts_inst, "backends", None)
         if isinstance(backends, dict):
-            for b in backends.values():
-                _apply(b)
-        _apply(getattr(tts_inst, "_fallback_tts", None))
+            for name, b in backends.items():
+                _apply(b, numeric_only=(name != "aliyun"))
+        _apply(getattr(tts_inst, "_fallback_tts", None), numeric_only=True)
         for attr in ("aliyun", "tencent", "cosyvoice"):
-            _apply(getattr(tts_inst, attr, None))
+            _apply(getattr(tts_inst, attr, None), numeric_only=(attr != "aliyun"))
 
     # 2) 持久化到设备配置：重连 overlay 重新注入，小程序同步显示。
     #    即使本次会话没有在线 TTS 实例（懒初始化未触发），配置也必须落库，
@@ -258,7 +349,7 @@ def change_voice(conn: "ConnectionHandler", voice_name: str = ""):
 
             row = get_agent_config_store().put_config(
                 device_id,
-                {"tts_provider": "AliyunTTS", "voice": voice_id},
+                {"tts_provider": provider, "voice": voice_id},
             )
             persisted = bool(row)
         except Exception as e:  # noqa: BLE001

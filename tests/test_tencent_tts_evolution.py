@@ -110,3 +110,29 @@ class TestTencentTTSEvolution(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTencentVoiceTypeDefense(unittest.TestCase):
+    """回归 12-11 播放停顿：VoiceType 任何路径被污染成字符串都不能进 API。"""
+
+    def test_string_voice_falls_back_to_default_int(self):
+        p = make_provider()
+        p.voice = "longanhuan_v3@四川话"
+        self.assertEqual(p._voice_type(), TTSProvider.DEFAULT_VOICE)
+        self.assertIsInstance(p._voice_type(), int)
+
+    def test_numeric_string_coerced_to_int(self):
+        p = make_provider()
+        p.voice = "1005"
+        self.assertEqual(p._voice_type(), 1005)
+        self.assertIsInstance(p._voice_type(), int)
+
+    def test_int_voice_passthrough(self):
+        p = make_provider()
+        p.voice = 402001
+        self.assertEqual(p._voice_type(), 402001)
+
+    def test_bool_voice_falls_back(self):
+        p = make_provider()
+        p.voice = True
+        self.assertEqual(p._voice_type(), TTSProvider.DEFAULT_VOICE)

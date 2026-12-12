@@ -3,6 +3,7 @@
 
 不依赖真 LLM、真 JWT、真 DB：mock conn 与 agent_config_store。
 """
+import copy
 import os
 import sys
 
@@ -38,6 +39,27 @@ def test_resolve_dialect_and_voice():
         vid, label = cv.resolve_voice(text)
         assert vid == expected, (text, vid, label)
         assert label, (text, label)
+
+
+def test_resolve_tencent_voice_returns_int():
+    """腾讯 VoiceType 必须是 int，字符串数字也要归一化。"""
+    vid, label = cv.resolve_voice("换成云小团", "TencentTTS")
+    assert vid == 402001 and isinstance(vid, int)
+    vid, label = cv.resolve_voice("402000", "TencentTTS")
+    assert vid == 402000 and isinstance(vid, int)
+
+
+def test_change_voice_tencent_keeps_provider(monkeypatch):
+    """腾讯租户口头换音色：不静默切到阿里云，voice 保持数字 int。"""
+    saved = {}
+    _patch_store(monkeypatch, saved)
+    conn = _Conn(voice=402001)
+    conn.config = {"selected_module": {"TTS": "TencentTTS"}}
+    r = cv.change_voice(conn, "换成云大围")
+    assert conn.tts.voice == 402002 and isinstance(conn.tts.voice, int)
+    assert saved["fields"]["tts_provider"] == "TencentTTS"
+    assert saved["fields"]["voice"] == 402002
+    assert "云大围" in r.response
 
 
 def test_resolve_unsupported_dialect_rejects():
@@ -111,13 +133,17 @@ class _RouterLike:
     """模拟生产 router：自身无 voice，真正发声在 backends 子实例。"""
 
     def __init__(self, backend_voice="longanqin_v3"):
-        self.backends = {"aliyun": _TTS(backend_voice), "tencent": _TTS("402001")}
+        self.backends = {"aliyun": _TTS(backend_voice), "tencent": _TTS(402001)}
         self.aliyun = self.backends["aliyun"]
         self._fallback_tts = self.backends["tencent"]
 
 
 def test_change_voice_updates_router_backends(monkeypatch):
-    """router 模式：必须改到子后端 voice，且即使 router 自身无 voice 也要写库。"""
+    """router 模式：主用阿里云子后端同步字符串音色，兜底腾讯保持数字。
+
+    回归 12-11 播放停顿：若把 longanhuan_v3@四川话 写进兜底 TencentTTS.voice，
+    主用偶发空音频转兜底时请求 VoiceType=<字符串> → 腾讯云报 int64 类型错误 → 整句静音。
+    """
     saved = {}
     _patch_store(monkeypatch, saved)
     router = _RouterLike(backend_voice="longanqin_v3")
@@ -126,10 +152,27 @@ def test_change_voice_updates_router_backends(monkeypatch):
 
     r = cv.change_voice(conn, "换成四川话")
     assert router.aliyun.voice == "longanhuan_v3@四川话"
-    # 兜底也同步，避免主/兜底音色打架
-    assert router._fallback_tts.voice == "longanhuan_v3@四川话"
+    # 兜底(腾讯)必须是数字，绝不能同步阿里云字符串音色
+    assert isinstance(router._fallback_tts.voice, int)
+    assert router._fallback_tts.voice == 402001
     assert saved["fields"]["voice"] == "longanhuan_v3@四川话"
     assert "四川话" in r.response
+
+
+def test_change_voice_numeric_voice_syncs_to_fallback(monkeypatch):
+    """数字音色(腾讯可识别)仍同步到兜底，避免主/兜底音色打架。"""
+    saved = {}
+    _patch_store(monkeypatch, saved)
+    router = _RouterLike(backend_voice="longanqin_v3")
+    router._fallback_tts.voice = "1005"
+    conn = _Conn()
+    conn.tts = router
+
+    # mock 一个返回纯数字的 resolve_voice
+    monkeypatch.setattr(cv, "resolve_voice", lambda name, provider="AliyunTTS": ("1005", "数字音色"))
+    cv.change_voice(conn, "1005")
+    assert router._fallback_tts.voice == 1005
+    assert isinstance(router._fallback_tts.voice, int)
 
 
 def test_detect_explicit_voice_command_hit():
@@ -160,3 +203,54 @@ def test_detect_explicit_voice_command_no_false_positive():
     for q in cases:
         got = cv.detect_voice_change_command(q)
         assert got is None, (q, got)
+
+
+def test_config_reload_voice_type_change_applies(monkeypatch):
+    """小程序改音色：字符串/数字类型变化也要原地生效，不再误报需重连。"""
+    # 本机缺 markitdown 等可选插件依赖；connection 导入时只用到 auto_import_modules
+    # 的副作用，测试里关掉它即可覆盖 request_config_reload 本身。
+    import fuguoai_plugins.loadplugins as loadplugins
+
+    monkeypatch.setattr(loadplugins, "auto_import_modules", lambda *args, **kwargs: None)
+    from fuguoai_core.connection import ConnectionHandler
+
+    class _Store:
+        def get_config(self, device_id):
+            return {"tts_provider": "TencentTTS", "voice": 402000}
+
+    monkeypatch.setattr(
+        "fuguoai_core.utils.agent_config_store.get_agent_config_store",
+        lambda: _Store(),
+    )
+
+    class _Log:
+        def bind(self, **kwargs):
+            return self
+
+        def info(self, *args, **kwargs):
+            pass
+
+        def warning(self, *args, **kwargs):
+            pass
+
+    fake = object.__new__(ConnectionHandler)
+    fake.device_id = "dev1"
+    base = {
+        "selected_module": {"TTS": "TencentTTS"},
+        "TTS": {"TencentTTS": {"voice": 1005}},
+        "prompt": "hi",
+    }
+    fake._base_config = copy.deepcopy(base)
+    fake.config = copy.deepcopy(base)
+    fake.logger = _Log()
+    fake.dialogue = None
+    tts = _TTS(1005)
+    tts.backends = {"tencent": tts}
+    tts._fallback_tts = None
+    fake.tts = tts
+
+    r = ConnectionHandler.request_config_reload(fake)
+    assert r["hot_reload"] is True
+    assert r["reconnect_required"] is False
+    assert tts.voice == 402000
+    assert isinstance(tts.voice, int)

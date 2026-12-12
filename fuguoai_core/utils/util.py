@@ -361,9 +361,19 @@ def audio_bytes_to_data_stream(
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     opus_encoder=None,
 ) -> None:
-    """音频二进制 → 流式 opus/pcm 帧。支持 wav/mp3/p3（p3 走专用解码）。"""
+    """音频二进制 → 流式 opus/pcm 帧。支持 wav/mp3/p3（p3 走专用解码）。
+
+    file_type='pcm'：裸 16bit 单声道 PCM 直通，不进 pydub。
+    pydub 的 from_file(format='pcm') 无法推断采样宽度，会抛 KeyError:'sample_width'
+    （阿里云 CosyVoice 返回裸 PCM，兜底一次性合成曾因此连抛 5 次后走备用后端，
+     同一句文本被重复下发 6 次造成设备音频断档）。
+    """
     if file_type == "p3":
         return p3.decode_opus_from_bytes_stream(audio_bytes, callback)
+    if file_type == "pcm":
+        # 上游（aliyun provider）已把 PCM 重采样到目标设备率，这里直接按帧切分。
+        _pcm_to_data_stream(audio_bytes, is_opus, callback, sample_rate, opus_encoder)
+        return
     raw_data = _load_pcm(BytesIO(audio_bytes), file_type, sample_rate)
     _pcm_to_data_stream(raw_data, is_opus, callback, sample_rate, opus_encoder)
 

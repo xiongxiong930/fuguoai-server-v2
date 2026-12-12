@@ -1619,23 +1619,45 @@ class ConnectionHandler:
             return result
 
         # 同 provider：原地更新 TTS 实例属性（下一轮合成生效）。
+        # 音色类型变化（如 "1005"→1005、402001→402000）不再误判为「需重连」：
+        # 按 provider 归一化后直接写实例，与口头 change_voice 走同一套语义。
         provider = new_sel
         new_tts_cfg = (new_cfg.get("TTS") or {}).get(provider) or {}
         tts_inst = getattr(self, "tts", None)
         updated = []
-        voice_needs_reconnect = False
+
+        target_voice = None
+        voice_is_numeric = False
+        raw_voice = new_tts_cfg.get("voice")
+        if raw_voice not in (None, ""):
+            if provider == "TencentTTS":
+                s = str(raw_voice).strip()
+                if s.isdigit():
+                    target_voice = int(s)
+                    voice_is_numeric = True
+            else:
+                target_voice = str(raw_voice)
+
+        def _set_voice(obj, numeric_only=False):
+            if obj is None or target_voice is None or not hasattr(obj, "voice"):
+                return
+            if numeric_only and not voice_is_numeric:
+                # 腾讯兜底绝不能收阿里云字符串音色，否则 VoiceType 类型错误整句静音。
+                return
+            old_v = getattr(obj, "voice")
+            if (old_v != target_voice) if voice_is_numeric else (str(old_v) != target_voice):
+                obj.voice = target_voice
+                updated.append(f"voice {old_v}→{target_voice}")
+
         if tts_inst is not None:
-            if "voice" in new_tts_cfg and hasattr(tts_inst, "voice"):
-                old_v = getattr(tts_inst, "voice")
-                new_v = new_tts_cfg["voice"]
-                # 数字 VoiceType 与原值类型一致才热切；字符串/数字混用（如 Edge 音色↔腾讯
-                # VoiceType）原地赋值会语义漂移，诚实标记需重连，由下一轮建连重新构建。
-                if isinstance(old_v, (int, str)) and isinstance(new_v, type(old_v)):
-                    if old_v != new_v:
-                        tts_inst.voice = new_v
-                        updated.append(f"voice {old_v}→{new_v}")
-                elif old_v != new_v:
-                    voice_needs_reconnect = True
+            _set_voice(tts_inst)
+            backends = getattr(tts_inst, "backends", None)
+            if isinstance(backends, dict):
+                for name, b in backends.items():
+                    _set_voice(b, numeric_only=(name != "aliyun"))
+            _set_voice(getattr(tts_inst, "_fallback_tts", None), numeric_only=True)
+            for attr in ("aliyun", "tencent", "cosyvoice"):
+                _set_voice(getattr(tts_inst, attr, None), numeric_only=(attr != "aliyun"))
             for key in ("speed", "volume"):
                 if key in new_tts_cfg and hasattr(tts_inst, key):
                     old_x = getattr(tts_inst, key)
@@ -1643,13 +1665,6 @@ class ConnectionHandler:
                     if old_x != new_x:
                         setattr(tts_inst, key, new_x)
                         updated.append(f"{key} {old_x}→{new_x}")
-            # 兜底 TTS 同步：与主用同 provider 时一并更新 voice，避免主兜底音色打架。
-            fb = getattr(tts_inst, "_fallback_tts", None)
-            if fb is not None and "voice" in new_tts_cfg and hasattr(fb, "voice"):
-                try:
-                    fb.voice = new_tts_cfg["voice"]
-                except Exception:
-                    pass
             # 预建连接绑定 speed；speed 变更时清槽强制下次同步建连，防止误用旧连接。
             if any(u.startswith("speed ") for u in updated):
                 if hasattr(tts_inst, "_prebuilt"):
@@ -1670,15 +1685,9 @@ class ConnectionHandler:
         # 兜底未挂载（组件尚未构建）时，下一轮 _ensure_components_ready 会用 self.config 构建，
         # 天然读到新音色 → 也算热切成功。
         result["applied"] = True
-        result["hot_reload"] = bool(updated) and not voice_needs_reconnect
-        result["reconnect_required"] = voice_needs_reconnect
-        if voice_needs_reconnect:
-            result["reason"] = (
-                "部分配置已更新，但音色类型变更需重连生效"
-                + (f"({', '.join(updated)})" if updated else "")
-            )
-        else:
-            result["reason"] = ("已热切: " + ", ".join(updated)) if updated else "配置已更新(音色无变化)"
+        result["hot_reload"] = bool(updated)
+        result["reconnect_required"] = False
+        result["reason"] = ("已热切: " + ", ".join(updated)) if updated else "配置已更新(音色无变化)"
         self.logger.bind(tag=TAG).info(f"[cfg-reload] {result['reason']}")
         return result
 

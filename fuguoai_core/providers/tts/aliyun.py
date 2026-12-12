@@ -39,6 +39,14 @@ _secret_cache = None
 _secret_lock = threading.Lock()
 
 
+class _SSEConnectionBroken(Exception):
+    """SSE 连接级故障（可安全重建重试）；got_audio 标记是否已下发过音频。"""
+
+    def __init__(self, msg, got_audio=False):
+        super().__init__(msg)
+        self.got_audio = got_audio
+
+
 def _resample(pcm, src, dst):
     """重采样代理（惰性 import 便于单测注入，运行时代理到已验证实现）。"""
     from fuguoai_core.utils.voicemail_player import _resample_pcm
@@ -86,6 +94,11 @@ class TTSProvider(TTSProviderBase):
         self.src_sample_rate = int(config.get("sample_rate", _ALIYUN_SR))
         # provider 返回原始 PCM；base 走 audio_bytes_to_data_stream(pcm) 直通
         self.audio_file_type = "pcm"
+        # SSE 连接复用：每段合成不再重建 TCP+TLS（跨地域握手是段间空档主因之一）。
+        # provider 为 per-connection 实例，同一连接内合成串行，复用安全；
+        # _sse_lock 兜住 text_to_stream / text_to_speak 偶发并发。
+        self._sse_conn = None
+        self._sse_lock = threading.Lock()
         self.credential = _load_credential()
         if self.credential is None:
             raise RuntimeError("AliyunTTS 密钥未配置（env 或 data/.audition_secret.json）")
@@ -116,8 +129,29 @@ class TTSProvider(TTSProviderBase):
 
         return _cb
 
+    def _new_sse_conn(self):
+        """新建并登记一条 HTTPS 连接（跨段复用载体）。"""
+        conn = http.client.HTTPSConnection(self._host(), timeout=30)
+        self._sse_conn = conn
+        return conn
+
+    def _close_sse_conn(self):
+        """丢弃当前 SSE 连接（半开/出错时调用，下一段自动重建）。"""
+        conn, self._sse_conn = getattr(self, "_sse_conn", None), None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def _stream_sse(self, text, on_chunk):
-        """同步：开 SSE 连接，逐块 base64 解码 PCM 调 on_chunk(bytes)。失败抛异常。"""
+        """同步：复用 SSE 连接，逐块 base64 解码 PCM 调 on_chunk(bytes)。
+
+        连接复用（2026-12-11）：同一 provider 实例跨段复用 HTTPSConnection，
+        消除每段 TCP+TLS 握手。跨地域到阿里云北京握手约数百 ms/段，长故事
+        十几段累计成设备侧可见的段间静默（见 WHA103-C3 播放停顿报告模式 C）。
+        响应读到 [DONE] 流结束才安全复用；连接级故障重建重试一次，业务错误不重试。
+        """
         path = "/api/v1/services/audio/tts/SpeechSynthesizer"
         headers = {
             "Authorization": "Bearer " + self.credential["key"],
@@ -141,11 +175,41 @@ class TTSProvider(TTSProviderBase):
                 "sample_rate": self.src_sample_rate,
             },
         }
-        # 方言 instruct：仅当音色含 @方言 且方言受支持时传；字段名为 input.instruction。
         if instruction:
             payload["input"]["instruction"] = instruction
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        conn = http.client.HTTPSConnection(self._host(), timeout=30)
+
+        with self._sse_lock:
+            for attempt in (0, 1):
+                conn = self._sse_conn
+                if conn is None:
+                    conn = self._new_sse_conn()
+                try:
+                    got_audio = self._stream_once(conn, path, body, headers, on_chunk)
+                    if not got_audio:
+                        # 空音频属上游异常，不重试（重试多烧额度且多半仍空）
+                        raise RuntimeError("AliyunTTS 返回空音频")
+                    return
+                except _SSEConnectionBroken as exc:
+                    # 连接级故障（半开/对端关闭/TLS 断）：丢弃重建，仅重试一次；
+                    # 已下发部分音频则不再重试，避免重复音频叠加。
+                    already = exc.got_audio
+                    self._close_sse_conn()
+                    if attempt == 0 and not already:
+                        logger.warning(f"[aliyun-tts] SSE 连接中断，重建重试: {text[:20]}")
+                        continue
+                    raise RuntimeError(f"AliyunTTS SSE 连接中断: {exc}") from exc
+                except Exception:
+                    # 业务错误（HTTP 状态/finish_reason/空音频）：连接状态未知→丢弃重建。
+                    self._close_sse_conn()
+                    raise
+
+    def _stream_once(self, conn, path, body, headers, on_chunk):
+        """单次 SSE 往返；返回是否收到音频。
+
+        仅把连接级异常归一为 _SSEConnectionBroken（带 got_audio 标记），
+        业务错误（HTTP/finish_reason）原样抛，不被误判为可重建重试。
+        """
         got_audio = False
         try:
             conn.request("POST", path, body=body, headers=headers)
@@ -174,10 +238,15 @@ class TTSProvider(TTSProviderBase):
                     if pcm:
                         got_audio = True
                         on_chunk(pcm)
-        finally:
-            conn.close()
-        if not got_audio:
-            raise RuntimeError("AliyunTTS 返回空音频")
+            return got_audio
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError) as e:
+            raise _SSEConnectionBroken(str(e), got_audio) from e
+
+    async def close(self):
+        """资源清理：关闭 SSE 连接，交回基类。"""
+        self._close_sse_conn()
+        await super().close()
+
 
     async def text_to_stream(self, text, pcm_callback, speed=None):
         """流式合成：SSE PCM → 重采样到设备率 → 回调。跑在 provider 线程，不阻塞事件循环。"""
