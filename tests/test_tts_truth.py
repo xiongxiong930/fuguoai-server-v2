@@ -76,6 +76,7 @@ def test_multi_provider_catalog():
     assert len(edge_entry["voices"]) == 6, len(edge_entry["voices"])
     # 腾讯音色白名单已搬运到后端，不再只有当前一个 voice
     assert len(by_id["TencentTTS"]["voices"]) >= 30, len(by_id["TencentTTS"]["voices"])
+    assert "403000" in {v["id"] for v in by_id["TencentTTS"]["voices"]}
     assert "CosyVoice" not in ids and "FlowTTS" not in ids
     # 没配的服务商不列
     assert [c["id"] for c in t.selectable_providers({"TTS": {"TencentTTS": {}}})] == ["TencentTTS"]
