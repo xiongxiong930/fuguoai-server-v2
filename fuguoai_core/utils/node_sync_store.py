@@ -38,6 +38,9 @@ SYNC_TABLES: Dict[str, Tuple[str, ...]] = {
     "family_members": ("family_id", "user_id"),
     "family_devices": ("device_id",),
     "device_usage": ("device_id", "session_id"),
+    # 设备归属固定路由：device_id -> home node。随 node_sync 双向同步，
+    # 入口/OTA 据此把设备稳定落到同一节点，避免内存态（在线会话/对讲）漂移。
+    "device_node_affinity": ("device_id",),
 }
 
 _DELETED_HASH = "__deleted__"
@@ -133,6 +136,19 @@ class NodeSyncStore:
         node_id = self._resolve_node_id()
         conn.execute("BEGIN IMMEDIATE")
         try:
+            # 业务表兜底建表：device_node_affinity 由归属路由模块引入，
+            # 必须在 _install_triggers 之前存在，否则触发器建不上。
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS device_node_affinity (
+                    device_id TEXT PRIMARY KEY,
+                    node_id TEXT NOT NULL,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS node_sync_state (

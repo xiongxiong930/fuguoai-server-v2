@@ -826,3 +826,26 @@ ability_erosion:
   protect_after: 3          # inferred 事实被确认 N 次升级 protected 禁自动驱逐
   trend_window: 5           # 通过率趋势窗口
   erosion_drop: 0.2         # 单调下降且跌幅超阈值 → alert
+
+# ===== 双活设备归属固定路由（默认关；入口分流的数据底座）=====
+# enabled=false 时归属 API 全部 no-op，现有单节点行为零变化。
+# nodes 为双活节点清单：capacity_url 指向各节点 /capacity，ws_url 是下发设备的 WS 地址。
+# 开启前置：两台的 /capacity 可达、node_sync 双向同步在跑、入口网关用 /capacity 摘挂。
+affinity:
+  enabled: false            # 关闭=所有设备仍按原逻辑接入，归属功能完全不生效
+  node_id: ""               # 留空则用 hostname / FUGUOAI_NODE_ID；建议每节点显式配置
+  ttl_seconds: 86400        # 归属 TTL；设备在线时由 WS 层 touch 续期，离线超时后可重新分配
+  ws_url: ""                # 单节点兜底 WS 地址（未配 nodes 时 ws_url_for 的回退）
+  nodes: []
+  # 示例（生产在 data/.config.yaml 覆盖，两台各自写自己的 node_id）：
+  # affinity:
+  #   enabled: true
+  #   node_id: prod-159
+  #   ttl_seconds: 86400
+  #   nodes:
+    # - node_id: prod-159
+    #   ws_url: ws://gw.fuguoai.cn:8000/fuguoai/v1/
+    #   capacity_url: http://127.0.0.1:8002/capacity
+    # - node_id: canary-43
+    #   ws_url: ws://gw-canary.fuguoai.cn:8000/fuguoai/v1/
+    #   capacity_url: http://43.139.239.126:8002/capacity
