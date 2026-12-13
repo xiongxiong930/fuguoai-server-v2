@@ -18,6 +18,7 @@ from fuguoai_core.providers.tools.device_iot import (
     handleIotDescriptors,
     handleIotStatus,
     handleIotSchedule,
+    handleIotBatteryReport,
 )
 
 _LOG = setup_logging()
@@ -39,6 +40,11 @@ class IotTextMessageHandler(TextMessageHandler):
         return TextMessageType.IOT
 
     async def handle(self, conn: "ConnectionHandler", packet: Dict[str, Any]) -> None:
+        # 固件 2026-12-13 新增的电量上报走 action 分支（独立于 descriptors/states）：
+        # {"type":"iot","action":"report_battery","level":N}
+        action = packet.get("action")
+        if action == "report_battery":
+            self._run_detached(conn, handleIotBatteryReport, packet.get("level"))
         for field, (handler, build) in _FIELD_ROUTES.items():
             if field in packet:
                 self._run_detached(conn, handler, *build(packet))

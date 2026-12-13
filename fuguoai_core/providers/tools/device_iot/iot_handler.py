@@ -123,6 +123,32 @@ async def handleIotStatus(conn: "ConnectionHandler", states):
         break
 
 
+async def handleIotBatteryReport(conn: "ConnectionHandler", level) -> None:
+    """处理固件经 iot 通道上报的电量帧 ``{"action":"report_battery","level":N}``。
+
+    固件 2026-12-13 新增的低频电量上报走独立 action 分支，不进 descriptors/states
+    （历史证明给 hello/descriptors 加字段易切后端分支，故复用 iot 通道加 action）。
+    device_id 取握手 Header（已在 connection 层 normalize 为小写无冒号），与
+    device_binding / device_status 存储形态一致，小程序 devices 列表可直接读到。
+    level 合法性（int 且 0<=N<=100）由 store 层统一校验；此处只防御缺 level 的情况
+    ——不能把 None 传给 set_battery（那语义是"清除上报"），缺失应整帧忽略。
+    """
+    if level is None:
+        logger.bind(tag=TAG).warning("[battery] 丢弃上报: level 缺失")
+        return
+    device_id = normalize_device_id(getattr(conn, "device_id", None))
+    if not device_id:
+        logger.bind(tag=TAG).warning("[battery] 丢弃上报: device_id 缺失")
+        return
+    try:
+        from fuguoai_core.utils.device_status_store import get_device_status_store
+        get_device_status_store().set_battery(device_id, level)
+        logger.bind(tag=TAG).info(
+            f"[battery] 设备上报电量入库 device={device_id} level={level}")
+    except Exception as e:  # 落库失败不影响 IoT 主流程
+        logger.bind(tag=TAG).warning(f"[battery] 电量落库失败(已忽略): {e}")
+
+
 async def handleIotSchedule(conn: "ConnectionHandler", schedule, full):
     """处理设备上行日程（契约 Part A.7 / M2 §5.1）。
 
