@@ -1576,6 +1576,44 @@ class ConnectionHandler:
         self.prompt = prompt
         self.dialogue.update_system_message(self.prompt)
 
+    def _schedule_provider_reconnect(self, new_provider: str) -> None:
+        """服务商变更后主动断连本连接，让设备自动重连加载新 TTS 引擎。
+
+        request_config_reload 由 HTTP handler 同步调用（不在连接的 event loop 线程），
+        故用 run_coroutine_threadsafe 把关 WS 投递到 self.loop 执行。WS 主循环的
+        ``async for`` 收到 ConnectionClosed → finally 走 _save_and_close 完整清理；
+        _server_close=True 让断连日志标记 server_initiated，便于排障。
+        设备固件断线会自动重连，握手时 apply_device_overlay 读到新 provider 即生效。
+        """
+        async def _do_close():
+            try:
+                self._server_close = True
+                ws = getattr(self, "websocket", None)
+                if ws is not None and not getattr(ws, "closed", False):
+                    self.logger.bind(tag=TAG).info(
+                        f"[cfg-reload] 主动断连触发引擎切换 device={self.device_id} "
+                        f"→ {new_provider}"
+                    )
+                    await ws.close()
+                else:
+                    self.logger.bind(tag=TAG).warning(
+                        "[cfg-reload] 连接已关闭，无需主动断连"
+                    )
+            except Exception as e:  # 断连失败不影响配置已保存的主流程
+                self.logger.bind(tag=TAG).warning(
+                    f"[cfg-reload] 主动断连异常(已忽略): {e}")
+
+        try:
+            loop = getattr(self, "loop", None)
+            if loop is not None and not loop.is_closed():
+                asyncio.run_coroutine_threadsafe(_do_close(), loop)
+            else:
+                self.logger.bind(tag=TAG).warning(
+                    "[cfg-reload] 无可用 event loop，主动断连跳过（配置已保存，重连后生效）")
+        except Exception as e:
+            self.logger.bind(tag=TAG).warning(
+                f"[cfg-reload] 投递断连任务失败(已忽略): {e}")
+
     def request_config_reload(self) -> dict:
         """热切设备级配置（小程序改音色/语速/音量后由 API 触发）。
 
@@ -1610,12 +1648,16 @@ class ConnectionHandler:
 
         old_sel = (self.config.get("selected_module") or {}).get("TTS")
         new_sel = (new_cfg.get("selected_module") or {}).get("TTS")
-        # provider 变化：实例类型不同，原地换不了 → 诚实告知需重连。
+        # provider 变化：实例类型不同，无法原地换 TTS 实例。
+        # 旧行为只标记"需重连"却从不触发，设备在线时一直用旧引擎 → 用户切音色没反应。
+        # 现在主动断连本连接：设备断线自动重连，握手时 apply_device_overlay 读到新 provider
+        # → 用新引擎构建 TTS，切换即时生效（代价：打断当前播放，用户切音色时已预期）。
         if old_sel != new_sel:
             result["applied"] = True
             result["reconnect_required"] = True
-            result["reason"] = f"TTS 服务商变更({old_sel}→{new_sel})，下一轮对话自动重连生效"
+            result["reason"] = f"TTS 服务商变更({old_sel}→{new_sel})，已主动断连，重连后生效"
             self.logger.bind(tag=TAG).info(f"[cfg-reload] {result['reason']}")
+            self._schedule_provider_reconnect(new_sel)
             return result
 
         # 同 provider：原地更新 TTS 实例属性（下一轮合成生效）。

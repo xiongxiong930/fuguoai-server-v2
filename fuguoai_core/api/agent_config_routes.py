@@ -46,7 +46,8 @@ def _trigger_hot_reload(device_id: str) -> dict:
     """写库后尝试热切在线连接的设备配置。
 
     设备离线时返回 reconnect_required=True（下次建连天然读新配置）；在线时调用
-    conn.request_config_reload() 原地更新，无需断线重连。任何异常都降级为"需重连"，
+    conn.request_config_reload()：同 provider 原地更新音色/语速；provider 变更则
+    由该函数主动断连、触发设备重连加载新引擎。任何异常都降级为"需重连"，
     绝不影响写库成功的主流程。
     """
     default = {"hot_reload": False, "reconnect_required": True, "detail": "设备离线或热切不可用，下次连接生效"}
