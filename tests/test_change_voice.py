@@ -204,6 +204,72 @@ def test_change_voice_numeric_voice_syncs_to_fallback(monkeypatch):
     assert isinstance(router._fallback_tts.voice, int)
 
 
+def test_resolve_provider_only_when_runtime_enabled(monkeypatch):
+    """「换成阿里云/腾讯」只在运行时确实启用该 provider 时识别。"""
+    monkeypatch.setattr(
+        "fuguoai_core.utils.tts_truth.selectable_providers",
+        lambda: [
+            {"id": "AliyunTTS", "name": "阿里云百炼"},
+            {"id": "TencentTTS", "name": "腾讯云语音合成"},
+        ],
+    )
+    assert cv.resolve_provider("换成阿里云") == ("AliyunTTS", "阿里云百炼")
+    assert cv.resolve_provider("用腾讯云吧") == ("TencentTTS", "腾讯云语音合成")
+    assert cv.resolve_provider("换成微软") == ("", "")
+
+
+def test_change_voice_provider_switch_hot_reload(monkeypatch):
+    """口头切服务商：写库 + request_config_reload 热切，不直接断连。"""
+    saved = {}
+    _patch_store(monkeypatch, saved)
+    monkeypatch.setattr(
+        cv, "resolve_provider", lambda text: ("AliyunTTS", "阿里云百炼")
+    )
+    monkeypatch.setattr(
+        cv, "_default_voice_for_provider", lambda p: ("longanqin_v3", "琴琴")
+    )
+    conn = _Conn(voice=402001)
+    conn.config = {"selected_module": {"TTS": "TencentTTS"}}
+    conn.request_config_reload = lambda: {
+        "hot_reload": True,
+        "reconnect_required": False,
+        "reason": "TTS 服务商变更(TencentTTS→AliyunTTS)，已原地重建引擎，下一段生效",
+    }
+
+    r = cv.change_voice(conn, "换成阿里云")
+    assert saved["fields"]["tts_provider"] == "AliyunTTS"
+    assert saved["fields"]["voice"] == "longanqin_v3"
+    assert "下一段生效" in r.response
+    assert "琴琴" in r.response
+    # 服务商切换交给 request_config_reload 原地重建，不在这里改旧实例 voice
+    assert conn.tts.voice == 402001
+
+
+def test_change_voice_provider_noop_when_same(monkeypatch):
+    """已经是该服务商：不写库、不重建，明确回话。"""
+    saved = {}
+    _patch_store(monkeypatch, saved)
+    monkeypatch.setattr(
+        cv, "resolve_provider", lambda text: ("TencentTTS", "腾讯云语音合成")
+    )
+    conn = _Conn(voice=402001)
+    conn.config = {"selected_module": {"TTS": "TencentTTS"}}
+    r = cv.change_voice(conn, "换成腾讯")
+    assert not saved
+    assert "当前已经使用" in r.response
+
+
+def test_detect_provider_command_short_circuit(monkeypatch):
+    """服务商切换也走确定性短路，不依赖 LLM 是否愿意调工具。"""
+    monkeypatch.setattr(
+        cv, "resolve_provider", lambda text: ("AliyunTTS", "阿里云百炼")
+        if "阿里" in text else ("", "")
+    )
+    for query in ("换成阿里云。", "用阿里云说话"):
+        got = cv.detect_voice_change_command(query)
+        assert got and cv.resolve_provider(got)[0] == "AliyunTTS", (query, got)
+
+
 def test_detect_explicit_voice_command_hit():
     """明确的祈使切换命令应被识别（用户实测说过的说法全覆盖）。"""
     cases = [

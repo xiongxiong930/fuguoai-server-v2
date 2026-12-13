@@ -87,6 +87,19 @@ _TENCENT_EXTRA_ALIASES: Dict[str, str] = {
     "推荐": "402001",
 }
 
+# 口头切服务商：用户说「阿里云 / 腾讯」时切 TTS provider，而不是把厂商名当音色名。
+# 只列用户最可能的说法；provider 是否真的可用由 resolve_provider() 再查运行时真值。
+_PROVIDER_ALIASES: Dict[str, str] = {
+    "阿里云": "AliyunTTS",
+    "阿里": "AliyunTTS",
+    "aliyun": "AliyunTTS",
+    "aliyuntss": "AliyunTTS",
+    "腾讯云": "TencentTTS",
+    "腾讯": "TencentTTS",
+    "tencent": "TencentTTS",
+    "tencenttss": "TencentTTS",
+}
+
 
 def _build_voice_catalog(provider: str = "AliyunTTS") -> Tuple[Dict[str, str], Dict[str, str]]:
     """(低名 voice id → 展示名, 中文别名 → voice id)，按 provider 从真源构建。"""
@@ -204,6 +217,59 @@ def resolve_voice(text: str, provider: str = "AliyunTTS") -> Tuple[str, str]:
     return "", "没有找到「%s」这个音色，可以说方言名或音色名" % raw
 
 
+def resolve_provider(text: str) -> Tuple[str, str]:
+    """把「阿里云/腾讯」解析为 (provider_key, 展示名)。
+
+    只返回运行时确实启用的服务商，避免口头切到一个没配密钥的 provider 导致静音。
+    复用 resolve_voice 的口语前缀/语气词归一规则，所以「换成阿里云」「用腾讯云吧」
+    都能识别。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return "", ""
+    normalized = raw
+    for prefix in ("换成", "切换成", "改成", "用", "换成用", "设置成", "换到", "说"):
+        if normalized.startswith(prefix) and len(normalized) > len(prefix):
+            normalized = normalized[len(prefix):].strip()
+            break
+    for suffix in ("说话", "声音", "音色", "吧", "哈", "呀", "呢", "啊", "的话"):
+        if normalized.endswith(suffix) and len(normalized) > len(suffix):
+            normalized = normalized[:-len(suffix)].strip()
+            break
+    key = _PROVIDER_ALIASES.get(normalized) or _PROVIDER_ALIASES.get(normalized.lower())
+    if not key:
+        return "", ""
+    try:
+        from fuguoai_core.utils.tts_truth import selectable_providers
+
+        for item in selectable_providers():
+            if item.get("id") == key:
+                return key, str(item.get("name") or key)
+    except Exception:  # noqa: BLE001
+        pass
+    return "", ""
+
+
+def _default_voice_for_provider(provider: str) -> Tuple[str, str]:
+    """取该服务商在运行时真值里的默认音色 (voice_id, label)。"""
+    try:
+        from fuguoai_core.utils.tts_truth import selectable_providers
+
+        for item in selectable_providers():
+            if item.get("id") != provider:
+                continue
+            voice_id = str(item.get("default_voice") or "").strip()
+            label = ""
+            for v in item.get("voices") or []:
+                if str(v.get("id")) == voice_id:
+                    label = str(v.get("label") or "")
+                    break
+            return voice_id, label
+    except Exception:  # noqa: BLE001
+        pass
+    return "", ""
+
+
 # 明确的口头切音色祈使句前缀。只认带命令动词的说法，裸音色名（如「四川话」）
 # 不短路——那更可能是回答别人的问题，交给 LLM 判断。
 _VOICE_CMD_PREFIXES = (
@@ -234,6 +300,9 @@ def detect_voice_change_command(query: str) -> Optional[str]:
             break
     if not candidate:
         return None
+    # 「换成阿里云/腾讯」是切服务商，必须同样短路，不能依赖 LLM 是否愿意调工具。
+    if resolve_provider(candidate)[0]:
+        return candidate
     voice_id, _ = resolve_voice(candidate)
     if voice_id:
         return candidate
@@ -247,10 +316,11 @@ change_voice_function_desc = {
     "function": {
         "name": "change_voice",
         "description": (
-            "当用户要求更换说话声音、音色或方言时调用，例如「换成四川话」「用东北话」"
-            "「换个女声」「用琴琴」。只在设备当前服务商内选音色；"
-            "音色或方言是否可用由工具按设备配置校验，不要凭记忆列举方言或未确认音色，"
-            "按工具返回的话术回答。切换后永久生效，直到用户再次更换。"
+            "当用户要求更换说话声音、音色、方言或语音服务商时调用，例如「换成四川话」"
+            "「用东北话」「换个女声」「用琴琴」「换成阿里云」「换成腾讯」。"
+            "说具体音色/方言时只在设备当前服务商内选；说阿里云/腾讯才是切服务商。"
+            "音色或服务商是否可用由工具按运行时配置校验，不要凭记忆列举方言或未确认音色，"
+            "按工具返回的话术回答。切换后永久生效；服务商切换下一段生效，不掉线。"
         ),
         "parameters": {
             "type": "object",
@@ -290,9 +360,70 @@ def _current_provider(conn: "ConnectionHandler", device_id: str) -> str:
 
 @register_function("change_voice", change_voice_function_desc, ToolType.SYSTEM_CTL)
 def change_voice(conn: "ConnectionHandler", voice_name: str = ""):
-    """按 LLM 指令切换设备音色：原地更新 + 持久化（保持当前服务商）。"""
+    """按 LLM 指令切换设备音色/服务商：原地更新 + 持久化。"""
     device_id = getattr(conn, "device_id", "") or ""
     provider = _current_provider(conn, device_id)
+
+    # 0) 服务商切换：「换成阿里云/腾讯」不是音色名，走与小程序同一条热切链路。
+    #    写库 → conn.request_config_reload() → 在线时原地重建 TTS 实例（下一段生效），
+    #    绝不主动断连、不重启设备。
+    target_provider, provider_label = resolve_provider(voice_name)
+    if target_provider:
+        if target_provider == provider:
+            return ActionResponse(
+                action=Action.RESPONSE,
+                result="音色未变化",
+                response="当前已经使用%s音色了" % provider_label,
+            )
+        voice_id, voice_label = _default_voice_for_provider(target_provider)
+        if not voice_id:
+            return ActionResponse(
+                action=Action.RESPONSE,
+                result="服务商切换失败",
+                response="当前后端没有启用%s音色" % provider_label,
+            )
+        persisted = False
+        try:
+            from fuguoai_core.utils.agent_config_store import get_agent_config_store
+
+            row = get_agent_config_store().put_config(
+                device_id,
+                {"tts_provider": target_provider, "voice": voice_id},
+            )
+            persisted = bool(row)
+        except Exception as e:  # noqa: BLE001
+            logger.bind(tag=TAG).warning(
+                f"服务商持久化失败 device={device_id}: {e}"
+            )
+        if not persisted:
+            return ActionResponse(
+                action=Action.RESPONSE,
+                result="服务商切换失败",
+                response="保存%s配置失败，请稍后再试" % provider_label,
+            )
+        hot = {}
+        try:
+            hot = conn.request_config_reload() or {}
+        except Exception as e:  # noqa: BLE001
+            logger.bind(tag=TAG).warning(f"服务商热切失败 device={device_id}: {e}")
+        logger.bind(tag=TAG).info(
+            f"服务商切换: device={device_id} {provider}→{target_provider} "
+            f"voice={voice_id} hot={hot.get('hot_reload')} reason={hot.get('reason', '')}"
+        )
+        if hot.get("hot_reload"):
+            response = "好的，我换成%s的%s了，下一段生效" % (
+                provider_label, voice_label or "音色"
+            )
+        elif hot.get("reconnect_required"):
+            response = "已切换到%s，下次连接生效" % provider_label
+        else:
+            response = "已保存为%s，下一段生效" % provider_label
+        return ActionResponse(
+            action=Action.RESPONSE,
+            result="服务商已切换",
+            response=response,
+        )
+
     voice_id, label = resolve_voice(voice_name, provider)
     if not voice_id:
         logger.bind(tag=TAG).info(f"音色切换被拒: input={voice_name!r} reason={label}")
