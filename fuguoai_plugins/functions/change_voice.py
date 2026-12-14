@@ -85,6 +85,14 @@ _TENCENT_EXTRA_ALIASES: Dict[str, str] = {
     "女生": "402001",
     "女声": "402001",
     "推荐": "402001",
+    # 口语「小女孩儿/小姑娘」不要靠 LLM 猜，直接映射腾讯女童声。
+    "小女孩": "403000",
+    "小女孩儿": "403000",
+    "小姑娘": "403000",
+    "女童": "403000",
+    "男童": "403008",
+    "小男孩": "403008",
+    "小男孩儿": "403008",
 }
 
 # 口头切服务商：用户说「阿里云 / 腾讯」时切 TTS provider，而不是把厂商名当音色名。
@@ -275,13 +283,13 @@ def _default_voice_for_provider(provider: str) -> Tuple[str, str]:
 _VOICE_CMD_PREFIXES = (
     "换成用", "切换成用", "切换到", "切换成", "切换为", "换成", "换用", "改成",
     "改为", "换到", "变声成", "变声为", "设置成", "设置为", "来个", "来点",
-    "用", "说", "换",
+    "换一个", "换个", "用", "说", "换",
 )
 # 询问能力/条件句不短路：这些要说方言不等于现在就换。
 _VOICE_CMD_EXCLUDE = ("吗", "什么", "哪些", "能不能", "可不可以", "会不会", "怎么", "?")
 
 
-def detect_voice_change_command(query: str) -> Optional[str]:
+def detect_voice_change_command(query: str, provider: str = "AliyunTTS") -> Optional[str]:
     """识别明确的口头切音色命令，命中返回交给 change_voice 的 voice_name。
 
     只短路「换成X / 用X / 换X」这类带动词的祈使句，且 X 必须能在白名单里
@@ -303,7 +311,10 @@ def detect_voice_change_command(query: str) -> Optional[str]:
     # 「换成阿里云/腾讯」是切服务商，必须同样短路，不能依赖 LLM 是否愿意调工具。
     if resolve_provider(candidate)[0]:
         return candidate
-    voice_id, _ = resolve_voice(candidate)
+    # 音色别名是 provider 相关的（云小璇/男生/小女孩儿只在腾讯有效）。
+    # 必须按设备当前 provider 解析，否则这些祈使句漏过短路，交给 LLM 后
+    # 就会出现“嘴上说已换、实际没调工具”的假切换。
+    voice_id, _ = resolve_voice(candidate, provider)
     if voice_id:
         return candidate
     if any(d in candidate for d in _UNSUPPORTED_DIALECTS):
@@ -459,6 +470,10 @@ def change_voice(conn: "ConnectionHandler", voice_name: str = ""):
             if old != target:
                 obj.voice = target
                 changed = True
+                # 腾讯 VoiceType 写在 WSS 预建连接 URL 里，换音色必须作废旧槽，
+                # 否则下一句仍走老连接 → 日志显示已切但听感不变。
+                if hasattr(obj, "_prebuilt"):
+                    obj._prebuilt = None
                 logger.bind(tag=TAG).info(
                     f"音色热切: device={device_id} {type(obj).__name__} {old}→{target}"
                 )

@@ -1706,6 +1706,9 @@ class ConnectionHandler:
             old_v = getattr(obj, "voice")
             if (old_v != target_voice) if voice_is_numeric else (str(old_v) != target_voice):
                 obj.voice = target_voice
+                # 腾讯 VoiceType 在预建 WSS URL 里，换音色必须作废预建槽。
+                if hasattr(obj, "_prebuilt"):
+                    obj._prebuilt = None
                 updated.append(f"voice {old_v}→{target_voice}")
 
         if tts_inst is not None:
@@ -1920,8 +1923,10 @@ class ConnectionHandler:
                 from fuguoai_plugins.functions.change_voice import (
                     detect_voice_change_command,
                     change_voice as _do_change_voice,
+                    _current_provider as _voice_current_provider,
                 )
-                _vc_name = detect_voice_change_command(query)
+                _vc_provider = _voice_current_provider(self, self.device_id)
+                _vc_name = detect_voice_change_command(query, _vc_provider)
                 if _vc_name:
                     _vc_resp = _do_change_voice(self, _vc_name)
                     _vc_text = self._apply_output_safety(_vc_resp.response)

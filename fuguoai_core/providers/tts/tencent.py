@@ -312,12 +312,20 @@ class TTSProvider(TTSProviderBase):
         ws = sid = None
         used_prebuilt = False
         if self._preconnect_enabled and self._prebuilt is not None:
-            _pws, _psid, _pspeed, _pts = self._prebuilt
+            _pws, _psid, _pspeed, _pvoice, _pts = self._prebuilt
             self._prebuilt = None  # 先取走，防并发重复用
-            if _pspeed == resolved_speed and (time.monotonic() - _pts) < 10:
+            # VoiceType 写在 WSS URL 里，握手后不可改。音色热切后旧预建连接
+            # 仍带老 VoiceType，必须按当前音色校验，否则“日志说已切、听感没变”。
+            if (_pspeed == resolved_speed
+                    and str(_pvoice) == str(self._voice_type())
+                    and (time.monotonic() - _pts) < 10):
                 ws, sid, used_prebuilt = _pws, _psid, True
                 logger.info("TTS预建连接命中(省握手)")
             else:
+                logger.info(
+                    "TTS预建连接作废(音色或语速变化) prevoice=%s curvoice=%s",
+                    _pvoice, self._voice_type(),
+                )
                 try:
                     await _pws.close()
                 except Exception:
@@ -455,7 +463,9 @@ class TTSProvider(TTSProviderBase):
         """后台预建下一轮连接；任何失败静默（回落同步建连）。"""
         try:
             ws, sid = await self._connect_ready(resolved_speed)
-            self._prebuilt = (ws, sid, resolved_speed, time.monotonic())
+            self._prebuilt = (
+                ws, sid, resolved_speed, self._voice_type(), time.monotonic()
+            )
         except asyncio.CancelledError:
             raise  # 关闭时取消，交给 close() 收尾
         except Exception:

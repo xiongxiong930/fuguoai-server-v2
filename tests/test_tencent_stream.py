@@ -10,6 +10,8 @@ import asyncio
 import json
 import os
 import sys
+import time
+from urllib.parse import urlparse, parse_qs
 from unittest.mock import patch, Mock, AsyncMock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -115,6 +117,49 @@ def test_stream_handshake_error_raises():
             raise AssertionError("应抛异常")
         except RuntimeError as e:
             assert "握手失败" in str(e), str(e)
+
+
+def test_prebuilt_connection_invalidated_on_voice_change():
+    """音色热切后旧 WSS 预建连接（URL 里带老 VoiceType）必须作废。
+
+    回归 12-14 用户实证：日志显示 402001→403013→402002，但听感没变；
+    根因是预建连接握手时锁定老 VoiceType，下一段直接复用。
+    """
+    p = _make_provider()
+    p.voice = 403013
+
+    class _OldWS:
+        def __init__(self):
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+    old = _OldWS()
+    p._prebuilt = (old, "old-sid", p.speed, 402001, time.monotonic())
+    p._prebuild_task = None
+
+    pcm = [b"\x00\x01" * 100]
+    fresh = _FakeWS(_handshake_then_pcm_then_final(pcm))
+
+    def _noop_task(coro):
+        coro.close()
+        return Mock(done=lambda: True)
+
+    with patch(
+        "fuguoai_core.providers.tts.tencent.websockets.connect",
+        new=AsyncMock(return_value=fresh),
+    ) as m, patch(
+        "fuguoai_core.providers.tts.tencent.asyncio.ensure_future",
+        side_effect=_noop_task,
+    ):
+        asyncio.run(p.text_to_stream("测试音色切换", lambda x: None))
+
+    assert old.closed, "旧音色预建连接必须关闭"
+    assert m.called, "应重新建连"
+    url = m.call_args[0][0]
+    qs = parse_qs(urlparse(url).query)
+    assert qs.get("VoiceType") == ["403013"], qs.get("VoiceType")
 
 
 def test_sample_rate_super_natural_2():

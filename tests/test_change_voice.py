@@ -91,6 +91,28 @@ def test_change_voice_tencent_keeps_provider(monkeypatch):
     assert "云大围" in r.response
 
 
+def test_change_voice_invalidates_prebuilt_connection(monkeypatch):
+    """换音色必须作废腾讯预建 WSS 槽：VoiceType 锁在旧连接 URL 里。"""
+    saved = {}
+    _patch_store(monkeypatch, saved)
+    conn = _Conn(voice=402001)
+    conn.config = {"selected_module": {"TTS": "TencentTTS"}}
+    conn.tts._prebuilt = ("old-ws", "old-sid", 0.0, 402001, 0.0)
+
+    cv.change_voice(conn, "换成云大围")
+    assert conn.tts.voice == 402002
+    assert conn.tts._prebuilt is None
+
+
+def test_detect_tencent_voice_by_current_provider():
+    """云小璇/男生/小女孩儿只在腾讯有效；短路必须按设备 provider 解析。"""
+    assert cv.detect_voice_change_command("换成云小璇", "TencentTTS") == "云小璇"
+    assert cv.detect_voice_change_command("换个男生", "TencentTTS") == "男生"
+    assert cv.detect_voice_change_command("换个小女孩儿", "TencentTTS") == "小女孩儿"
+    # 不传 provider 时按阿里解析，腾讯别名不该短路（避免误切）
+    assert cv.detect_voice_change_command("换成云小璇") is None
+
+
 def test_resolve_unsupported_dialect_rejects():
     """武汉话等不支持方言明确拒绝，不产生会静音的 voice id。"""
     vid, reason = cv.resolve_voice("换成武汉话")
