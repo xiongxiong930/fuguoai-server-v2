@@ -31,6 +31,34 @@ _SKIPPABLE_PUNCT = frozenset("，,。.！!“”\"：:-－、[]【】~")
 _PROVIDER_PARTS = ("fuguoai_core", "providers", "tts")
 _PROVIDER_PKG = "fuguoai_core.providers.tts"
 
+# 顶层 TTS 通用调参：历史上写在 config 顶层，但 provider 实例只收到
+# config["TTS"][picked] 子段，导致这些开关从未生效（12-14 段间卡顿实证）。
+# 工厂统一注入，provider 子段显式配置优先。
+_GLOBAL_TTS_TUNING = (
+    "tts_segment_min_chars",
+    "tts_segment_max_chars",
+    "first_comma_boundary",
+    "first_comma_min_seg",
+    "tts_audio_send_delay",
+)
+
+
+def _with_global_tts_tuning(spec):
+    """把顶层 TTS 调参注入 provider 配置副本；不改调用方原配置。"""
+    if not isinstance(spec, dict):
+        return spec
+    try:
+        from fuguoai_core.utils.config_holder import get_config
+
+        root = get_config() or {}
+    except Exception:  # noqa: BLE001
+        return spec
+    merged = dict(spec)
+    for key in _GLOBAL_TTS_TUNING:
+        if key in root and key not in merged:
+            merged[key] = root[key]
+    return merged
+
 
 def create_instance(class_name, *args, **kwargs):
     """按配置里的 type 加载对应 TTS provider 并实例化。
@@ -49,6 +77,8 @@ def create_instance(class_name, *args, **kwargs):
         provider_cls = getattr(module, "TTSProvider", None)
         if provider_cls is None:
             raise RuntimeError(f"TTS provider 模块未完整初始化: {module_name}")
+        if args and isinstance(args[0], dict):
+            args = (_with_global_tts_tuning(args[0]),) + tuple(args[1:])
         return provider_cls(*args, **kwargs)
 
 
