@@ -73,12 +73,14 @@ _KNOWN_VOICES = {
         "1051": "WeRose（女·英文）",
     },
     "EdgeTTS": {
+        # 只留实测能稳定出音频的标准音色。方言音色 liaoning-Xiaobai /
+        # shaanxi-Xiaobei / sichuan-Yunxi 微软服务侧收到 turn.start 后不发音频
+        # 直接关连接(close 1007)，句句走 15s 超时兜底 → 真机卡顿（12-14 实证），
+        # 一律不暴露。liaoning-Xiaobei 虽可用但按用户口径一并不要。
         "zh-CN-XiaoxiaoNeural": "晓晓（女·青年）",
         "zh-CN-YunxiNeural": "云希（男·青年）",
         "zh-CN-YunyangNeural": "云扬（男·新闻）",
         "zh-CN-XiaoyiNeural": "小艺（女）",
-        "zh-CN-liaoning-XiaobaiNeural": "小白（辽宁话）",
-        "zh-CN-shaanxi-XiaobeiNeural": "小北（陕西话）",
     },
 }
 
