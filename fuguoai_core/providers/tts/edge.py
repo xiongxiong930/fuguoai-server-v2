@@ -23,6 +23,21 @@ except Exception:  # pragma: no cover
 TAG = __name__
 logger = setup_logging()
 
+
+async def _safe_close(communicate):
+    """关闭 Communicate：edge_tts 7.4.2 移除了 close()，7.2.x 仍有。
+
+    升级后 close 不再存在，静默跳过；保留对旧版/未来版的兼容，避免
+    清理路径抛 AttributeError。真正的连接释放在 stream() 结束时由库内部完成。
+    """
+    closer = getattr(communicate, "close", None)
+    if closer is None:
+        return
+    try:
+        await closer()
+    except Exception:
+        pass
+
 # TTS 并发闸：限制同时打到微软 Edge TTS 外部服务的请求数。
 # 多设备同时开口 = 多路并行外部请求，上游限流/抖动时全部互相等待放大卡顿
 # （C3 卡顿同源）。Semaphore 超额排队而非全部打爆上游；单路仍受 P0-1
@@ -77,10 +92,7 @@ async def _keepalive_warm_once(voice, rate, volume, pitch, timeout):
                     pass  # 预热音频直接丢弃，绝不下发设备
         await asyncio.wait_for(_drain(), timeout=timeout)
     finally:
-        try:
-            await communicate.close()
-        except Exception:
-            pass
+        await _safe_close(communicate)
 
 
 def _keepalive_loop():
@@ -275,16 +287,10 @@ class TTSProvider(TTSProviderBase):
                 async with _get_tts_semaphore():
                     return await asyncio.wait_for(_collect(), timeout=timeout)
         except asyncio.TimeoutError:
-            try:
-                await communicate.close()
-            except Exception:
-                pass
+            await _safe_close(communicate)
             raise Exception(f"Edge TTS 请求超时(>{timeout}s)，已中止以免线程挂死")
         except Exception as e:
-            try:
-                await communicate.close()
-            except Exception:
-                pass
+            await _safe_close(communicate)
             raise Exception(f"Edge TTS请求失败: {e}")
 
     async def text_to_stream(self, text, pcm_callback):

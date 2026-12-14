@@ -8,7 +8,7 @@ PyYAML==6.0.2  # 修正原 pyyml 笔误（原包不存在）；devices_routes �
 opuslib_next==1.1.5
 pydub==0.25.1
 openai==2.8.1
-edge_tts==7.2.6
+edge_tts==7.4.2  # 7.2.6 的 Sec-MS-GEC v1 token 被微软拒 403；7.4.2 走 v2 鉴权
 fastembed==0.8.0
 httpx==0.28.1
 aiohttp==3.14.3  # CVE: 3.13.2 有 33 项已知漏洞，3.14.3 已修复

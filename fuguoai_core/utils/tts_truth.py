@@ -227,10 +227,11 @@ def selectable_providers(config: dict = None):
         section = tts.get(key)
         if not isinstance(section, dict):
             continue
-        # EdgeTTS 默认不列入小程序下拉：微软 speech.platform.bing.com 对云服务器 IP
-        # 返回 403（2026-12-10 实测 159/canary 均失败，本地家用宽带可用）。
-        # 列出来会诱导用户选一个必然静音的服务商。如需开放（例如换了出口 IP），
-        # 在配置段显式 edge_selector_enabled: true。
+        # EdgeTTS 默认不列入小程序下拉（保守默认，非服务不可用）：
+        # 2026-12-14 定案——此前 403 真因是 edge_tts 7.2.6 只发 Sec-MS-GEC v1
+        # token，微软升级鉴权到 v2 后拒绝；不是机房 IP 被封（同机同网 7.4.2
+        # 成功、7.2.6 失败，已分离变量实证）。requirements 已升 7.4.2 走 v2，
+        # 合成可用。如需在下拉开放微软音色，配置段显式 edge_selector_enabled: true。
         if key == "EdgeTTS" and not section.get("edge_selector_enabled"):
             continue
         voices = provider_voices(key, cfg)  # [(id,label)]
