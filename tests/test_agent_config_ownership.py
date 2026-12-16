@@ -8,6 +8,8 @@ import sys
 import json
 import time
 
+import pytest
+
 sys.path.insert(0, "/opt/fuguoai-server")
 
 import yaml
@@ -16,8 +18,10 @@ from fuguoai_config.config_loader import get_project_dir
 cfg = yaml.safe_load(open(get_project_dir() + "config.yaml"))
 SECRET = (cfg.get("miniprogram") or {}).get("jwt_secret")
 if not SECRET:
-    print("SKIP: miniprogram.jwt_secret 未配置，跳过归属校验测试")
-    sys.exit(0)
+    pytest.skip(
+        "SKIP: miniprogram.jwt_secret 未配置，跳过归属校验测试",
+        allow_module_level=True,
+    )
 
 import jwt
 import urllib.request

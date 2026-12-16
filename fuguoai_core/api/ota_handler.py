@@ -34,6 +34,46 @@ def _only_filename(path: str) -> str:
     return os.path.basename(path)
 
 
+def _tenant_dir(tenant: str) -> str:
+    """租户名 → 安全的固件子目录名；非法/空返回空串（走根目录兼容 default）。
+
+    租户名来自 device_tenant_store / device_tenant_map，正常是 hepingli 这类
+    标识符。这里白名单校验，杜绝 `../` 穿越到 data/bin 之外。
+    """
+    t = str(tenant or "").strip()
+    return t if re.match(r"^[A-Za-z0-9_\-]+$", t) else ""
+
+
+def _firmware_download_base(config: dict) -> str:
+    """构造固件下载基址（公网可达）。
+
+    历史 bug：曾借 vision_explain 拼 URL，但 vision_explain 配在 :8000，
+    而 OTA 下载路由实际挂 http_port(8002) → 设备拿到错误端口下载失败。
+    现改为显式基址配置优先；未配置时从 vision_explain 取 scheme://host，
+    端口强制换成 http_port。本机 IP 场景保持原样（仅模板占位时）。
+    """
+    ota = config.get("ota") or {}
+    base = str(ota.get("download_base") or "").strip()
+    if base and "你的" not in base and "placeholder" not in base.lower():
+        return base.rstrip("/")
+    server = config.get("server", {}) or {}
+    port = int(server.get("http_port", 8002))
+    vision = get_vision_url(config) or ""
+    host = ""
+    scheme = "http"
+    try:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(vision)
+        host = parts.hostname or ""
+        scheme = parts.scheme or "http"
+    except Exception:  # noqa: BLE001
+        host = ""
+    if not host:
+        host = get_local_ip()
+    return f"{scheme}://{host}:{port}"
+
+
 def _version_tuple(version: str) -> Tuple[int, ...]:
     """把版本串解析为可比的数值元组；非数字段忽略。"""
     digits = re.findall(r"\d+", version or "")
@@ -52,18 +92,25 @@ def _version_greater(candidate: str, current: str) -> bool:
     return False
 
 
-def _firmware_files(bin_dir: str) -> Dict[str, List[Tuple[str, str]]]:
-    """扫描 bin 目录，按 ``{model}_{version}.bin`` 命名归并，每个型号按版本降序。"""
+def _firmware_files(bin_dir: str, subdir: str = "") -> Dict[str, List[Tuple[str, str]]]:
+    """扫描 bin 目录，按 ``{model}_{version}.bin`` 命名归并，每个型号按版本降序。
+
+    subdir 非空时扫 ``bin_dir/subdir/*.bin``（租户专属固件目录）；返回元组的
+    第二项是相对 HTTP 根的文件名（含 ``tenant/`` 前缀），供下载 URL 直接使用。
+    """
     grouped: Dict[str, List[Tuple[str, str]]] = {}
-    if not os.path.isdir(bin_dir):
-        os.makedirs(bin_dir, exist_ok=True)
+    scan_dir = os.path.join(bin_dir, subdir) if subdir else bin_dir
+    if not os.path.isdir(scan_dir):
+        if not subdir:
+            os.makedirs(bin_dir, exist_ok=True)
         return grouped
-    for path in glob.glob(os.path.join(bin_dir, "*.bin")):
+    for path in glob.glob(os.path.join(scan_dir, "*.bin")):
         fname = os.path.basename(path)
         match = re.match(r"^(.+?)_([0-9][A-Za-z0-9.\-_]*)\.bin$", fname)
         if not match:
             continue
-        grouped.setdefault(match.group(1), []).append((match.group(2), fname))
+        rel = f"{subdir}/{fname}" if subdir else fname
+        grouped.setdefault(match.group(1), []).append((match.group(2), rel))
     for items in grouped.values():
         items.sort(key=lambda entry: _version_tuple(entry[0]), reverse=True)
     return grouped
@@ -98,7 +145,8 @@ class OTAHandler(BaseHandler):
         self._firmware_cache: Dict[str, object] = {
             "updated_at": 0,
             "ttl": int(config.get("firmware_cache_ttl", 30)),
-            "files_by_model": {},
+            # 键=固件子目录名（""=根目录/default，hepingli=租户专属），值={model: [(version, rel)]}
+            "files_by_dir": {},
         }
         # 响应级缓存：同设备(型号+版本)在 TTL 内复用，避免重连刷固件+日志
         self._response_cache: Dict[str, Tuple[float, dict]] = {}
@@ -109,11 +157,18 @@ class OTAHandler(BaseHandler):
         now = int(time.time())
         cache = self._firmware_cache
         if now - int(cache.get("updated_at", 0)) < int(cache.get("ttl", 30)) and cache.get(
-            "files_by_model"
+            "files_by_dir"
         ):
             return
         try:
-            cache["files_by_model"] = _firmware_files(self.bin_dir)
+            files_by_dir: Dict[str, dict] = {"": _firmware_files(self.bin_dir)}
+            # 租户子目录：只收合法标识符目录，忽略隐藏/临时目录。
+            if os.path.isdir(self.bin_dir):
+                for name in os.listdir(self.bin_dir):
+                    safe = _tenant_dir(name)
+                    if safe and safe == name and os.path.isdir(os.path.join(self.bin_dir, name)):
+                        files_by_dir[name] = _firmware_files(self.bin_dir, name)
+            cache["files_by_dir"] = files_by_dir
             cache["updated_at"] = now
         except Exception as exc:  # noqa: BLE001
             self.logger.bind(tag=LOG).error(f"刷新固件缓存失败: {exc}")
@@ -139,16 +194,57 @@ class OTAHandler(BaseHandler):
             return configured
         return f"ws://{local_ip}:{port}/fuguoai/v1/"
 
-    def _pick_firmware_url(self, model: str, current_version: str) -> Tuple[str, str]:
-        """返回 (chosen_version, download_url)；无更新则返回 (current_version, '')。"""
+    def _pick_firmware_url(
+        self, model: str, current_version: str, tenant: str = "", gray_ok: bool = True
+    ) -> Tuple[str, str]:
+        """返回 (chosen_version, download_url)；无更新则返回 (current_version, '')。
+
+        - gray_ok=False（灰度白名单未命中）：一律不给固件，设备判定无更新。
+        - tenant 非空：优先扫 ``data/bin/{tenant}/`` 的专属固件；未命中再回落
+          根目录（default 通用包），保证老设备/未映射设备行为不变。
+        - 下载 URL 用 http_port 拼，修复历史 vision_explain(:8000) 端口错配。
+        """
+        if not gray_ok:
+            return current_version, ""
         self._reload_firmware_cache()
-        files_by_model = self._firmware_cache.get("files_by_model", {})
-        for version, fname in files_by_model.get(model, []):
-            if _version_greater(version, current_version):
-                base = get_vision_url(self.config)
-                url = base.replace("/mcp/vision/explain", f"/fuguoai/ota/download/{fname}")
-                return version, url
+        files_by_dir: Dict[str, dict] = self._firmware_cache.get("files_by_dir", {}) or {}
+        safe_tenant = _tenant_dir(tenant)
+        # 租户目录优先，根目录兜底；顺序去重。
+        dirs = []
+        if safe_tenant:
+            dirs.append(safe_tenant)
+        dirs.append("")
+        for d in dirs:
+            for version, rel in files_by_dir.get(d, {}).get(model, []):
+                if _version_greater(version, current_version):
+                    base = _firmware_download_base(self.config)
+                    return version, f"{base}/fuguoai/ota/download/{rel}"
         return current_version, ""
+
+    def _tenant_and_gray(self, device_id: str) -> Tuple[str, bool]:
+        """解析设备租户 + 灰度白名单判定。
+
+        返回 (tenant, gray_ok)：
+        - tenant 走既有 resolve_tenant_id（动态映射优先，未命中 default）。
+        - 灰度默认关闭（gray 段缺失/空白名单）→ gray_ok=True，零行为变化；
+          开启时只有白名单内的 device_id 拿到固件，其余设备判定无更新。
+        """
+        tenant = ""
+        try:
+            from fuguoai_core.utils.brand_kb import resolve_tenant_id
+
+            tenant = resolve_tenant_id(self.config, device_id) or ""
+        except Exception:  # noqa: BLE001
+            tenant = ""
+        if tenant == "default":
+            tenant = ""  # default 走根目录，保持既有行为
+
+        ota = self.config.get("ota") or {}
+        gray_devices = ota.get("gray_devices") or []
+        if not isinstance(gray_devices, (list, tuple, set)):
+            gray_devices = []
+        gray_ok = (not gray_devices) or (device_id in gray_devices)
+        return tenant, bool(gray_ok)
 
     def _build_mqtt_section(self, device_id: str, model: str) -> Optional[dict]:
         server = self.config.get("server", {})
@@ -244,7 +340,10 @@ class OTAHandler(BaseHandler):
             )
             server = self.config.get("server", {})
 
-            cache_key = f"{device_id}|{model}|{version}"
+            # 租户/灰度纳入上下文：租户决定选哪个固件目录，灰度决定给不给固件。
+            # 默认无映射(tenant="")+空白名单(gray_ok=True) → 与旧行为完全一致。
+            tenant, gray_ok = self._tenant_and_gray(device_id)
+            cache_key = f"{device_id}|{model}|{version}|t:{tenant}|g:{int(gray_ok)}"
             # affinity 开启时，把归属节点纳入缓存键：归属迁移/重分配后地址立即生效，
             # 不会在 60s 内继续下发旧节点地址。关闭时键不变，零行为变化。
             try:
@@ -278,7 +377,7 @@ class OTAHandler(BaseHandler):
                     client_id, device_id, ws_port
                 )
 
-            chosen_version, url = self._pick_firmware_url(model, version)
+            chosen_version, url = self._pick_firmware_url(model, version, tenant, gray_ok)
             if url:
                 payload["firmware"]["version"] = chosen_version
                 payload["firmware"]["url"] = url
@@ -322,14 +421,25 @@ class OTAHandler(BaseHandler):
 
     async def handle_download(self, request: web.Request) -> web.StreamResponse:
         try:
-            fname = request.match_info.get("filename", "")
-            if not fname:
+            rel = request.match_info.get("filename", "")
+            if not rel:
                 raise web.HTTPBadRequest(text="filename required")
-            fname = _only_filename(fname)
+            # 支持 "tenant/xxx.bin"（租户固件）与 "xxx.bin"（根目录通用包）两种；
+            # 逐段校验 + realpath 前缀校验，杜绝 ../ 穿越出 data/bin。
+            parts = rel.split("/")
+            if len(parts) > 2:
+                raise web.HTTPBadRequest(text="invalid path")
+            tenant = ""
+            fname = parts[-1]
+            if len(parts) == 2:
+                tenant = _tenant_dir(parts[0])
+                if not tenant or tenant != parts[0]:
+                    raise web.HTTPBadRequest(text="invalid tenant")
             if not re.match(r"^[A-Za-z0-9.\-_]+\.bin$", fname):
                 raise web.HTTPBadRequest(text="invalid filename")
 
-            target = os.path.realpath(os.path.join(self.bin_dir, fname))
+            subdir = os.path.join(self.bin_dir, tenant) if tenant else self.bin_dir
+            target = os.path.realpath(os.path.join(subdir, fname))
             root = os.path.realpath(self.bin_dir)
             if target != root and not target.startswith(root + os.sep):
                 raise web.HTTPForbidden(text="forbidden")

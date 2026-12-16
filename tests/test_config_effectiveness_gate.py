@@ -77,3 +77,19 @@ def test_template_segment_window_is_not_zero():
     assert int(cfg.get("tts_segment_min_chars", 0)) > 0, (
         "tts_segment_min_chars=0 会导致长故事逐句合成、段间 1-3s 空档"
     )
+
+
+def test_brandkb_similarity_gate_in_template():
+    """回归护栏：BrandKB 检索必须带相似度门槛。
+
+    12-16 和平里"总说唱歌"根因是模板/运行时 min_score=rel_gap=0.0，
+    任意问候都强塞 top3，噪声条目被 LLM 当事实。模板要与两机运行时真值一致。
+    """
+    cfg = _load_config()
+    bkb = cfg.get("BrandKB") or {}
+    assert float(bkb.get("min_score", 0.0) or 0.0) >= 0.5, (
+        "BrandKB.min_score 低于 0.5 会把弱相关条目塞进 prompt（12-16 唱歌误答同型）"
+    )
+    assert float(bkb.get("rel_gap", 0.0) or 0.0) > 0, (
+        "BrandKB.rel_gap=0 会让陪跑噪声条目一起进入 top3"
+    )

@@ -80,6 +80,7 @@ def register_brand_kb_routes(app):
     app.router.add_post("/api/v1/admin/brand-kb/docs", _handle_submit)
     app.router.add_get("/api/v1/admin/brand-kb/docs", _handle_list)
     app.router.add_get("/api/v1/admin/brand-kb/docs/{doc_id}", _handle_get)
+    app.router.add_get("/api/v1/admin/brand-kb/runtime", _handle_runtime)
     app.router.add_post("/api/v1/admin/brand-kb/docs/{doc_id}/publish", _handle_publish)
     app.router.add_post("/api/v1/admin/brand-kb/docs/{doc_id}/reject", _handle_reject)
     app.router.add_options("/api/v1/admin/brand-kb/{tail:.*}", _handle_options)
@@ -133,6 +134,33 @@ async def _handle_list(request: web.Request):
     except Exception as e:
         return _err(500, f"list failed: {e}", 500)
     return _ok({"items": docs, "total": len(docs)})
+
+
+async def _handle_runtime(request: web.Request):
+    """GET /api/v1/admin/brand-kb/runtime?query=...&tenant_id=... —— 服务进程内检索自检。
+
+    只读，不写数据。用来堵住「配置写了 / 数据有了，但服务单例 embedding 错位」这类
+    看不见的失效：直接回当前单例的 enabled/emb_type/阈值和真实 retrieve 命中。
+    """
+    if not _is_admin(request):
+        return _err(403, "admin token required", 403)
+    bkb = _bkb()
+    query = (request.query.get("query") or "").strip()
+    tenant_id = (request.query.get("tenant_id") or "").strip() or "default"
+    try:
+        hits = bkb.retrieve(query, tenant_id=tenant_id) if query else []
+        return _ok({
+            "enabled": bkb.enabled,
+            "emb_type": getattr(bkb, "_emb_type", ""),
+            "top_k": bkb.top_k,
+            "min_score": bkb.min_score,
+            "rel_gap": bkb.rel_gap,
+            "tenant_id": tenant_id,
+            "query": query,
+            "hits": [{"title": d.get("title", ""), "id": d.get("id", "")} for d in hits],
+        })
+    except Exception as e:
+        return _err(500, f"runtime self-check failed: {e}", 500)
 
 
 async def _handle_get(request: web.Request):

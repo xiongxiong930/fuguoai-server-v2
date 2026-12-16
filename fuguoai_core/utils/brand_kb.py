@@ -373,6 +373,11 @@ class BrandKB:
 
 _brand_kb = None
 _brand_kb_lock = threading.Lock()
+# 12-16 命中质量事故的最后一环：单例热更新只刷 enabled/min_score/rel_gap，
+# 若首建时拿到的 embedding 配置为空/旧值（如 local），而数据向量是 local-st，
+# retrieve() 会因 emb_type 不匹配跳过全部条目，日志上 brand=0.000 且模型永远答“拿不准”。
+# 这里按 embedding 配置签名重建实例，保证“配置真值→实例 embedding”一致。
+_brand_kb_emb_sig = None
 
 
 def _global_config():
@@ -430,24 +435,45 @@ def resolve_tool_triggers(config=None, device_id="") -> list:
     return out
 
 
+def _embedding_signature(cfg) -> str:
+    """embedding 配置指纹：变了就必须重建实例，不能只改 enabled/阈值。"""
+    bkb = (cfg.get("BrandKB", {}) or {}) if isinstance(cfg, dict) else {}
+    emb = bkb.get("embedding") or {}
+    try:
+        return json.dumps(emb, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        return str(emb)
+
+
 def get_brand_kb(config=None):
-    """进程级单例；支持运行时热更新 enabled 开关（与 get_tourism_kb 同范式）。
+    """进程级单例；支持运行时热更新阈值与 embedding（与 get_tourism_kb 同范式）。
 
     调用方不传 config 时回退全局配置单例（config_holder.get_config），
     避免「首个调用者是 HTTP 路由（无 config）导致单例以 disabled 建实例」的坑——
     那样会让 core 注入 / search_brand_kb 工具在 159 上整个失效。
+
+    12-16 补：embedding 配置变化必须重建实例。旧实现只刷 enabled/min_score/rel_gap，
+    若首建时没有 embedding.type（local）而数据向量是 local-st，retrieve 会全量跳过，
+    表现为“知识库有 40 条但模型一条都用不上”。签名变化即重建，杜绝半热更。
     """
-    global _brand_kb
-    if _brand_kb is None:
+    global _brand_kb, _brand_kb_emb_sig
+    cfg = config if isinstance(config, dict) else _global_config()
+    sig = _embedding_signature(cfg)
+    if _brand_kb is None or _brand_kb_emb_sig != sig:
         with _brand_kb_lock:
-            if _brand_kb is None:
-                cfg = config if isinstance(config, dict) else _global_config()
+            if _brand_kb is None or _brand_kb_emb_sig != sig:
+                old = _brand_kb
                 _brand_kb = BrandKB(cfg)
-    elif isinstance(config, dict):
-        # 热更新 enabled 开关与检索参数（reload / 每连接同步）
-        bkb_cfg = (config.get("BrandKB", {}) or {})
-        _brand_kb.enabled = bool(bkb_cfg.get("enabled", False))
-        _brand_kb.top_k = int(bkb_cfg.get("top_k", _brand_kb.top_k))
-        _brand_kb.min_score = float(bkb_cfg.get("min_score", _brand_kb.min_score) or _brand_kb.min_score)
-        _brand_kb.rel_gap = float(bkb_cfg.get("rel_gap", _brand_kb.rel_gap) or _brand_kb.rel_gap)
+                _brand_kb_emb_sig = sig
+                if old is not None:
+                    try:
+                        old._executor.shutdown(wait=False)
+                    except Exception:
+                        pass
+        return _brand_kb
+    bkb_cfg = (cfg.get("BrandKB", {}) or {})
+    _brand_kb.enabled = bool(bkb_cfg.get("enabled", False))
+    _brand_kb.top_k = int(bkb_cfg.get("top_k", _brand_kb.top_k))
+    _brand_kb.min_score = float(bkb_cfg.get("min_score", _brand_kb.min_score) or _brand_kb.min_score)
+    _brand_kb.rel_gap = float(bkb_cfg.get("rel_gap", _brand_kb.rel_gap) or _brand_kb.rel_gap)
     return _brand_kb

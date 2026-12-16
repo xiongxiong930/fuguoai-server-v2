@@ -5,9 +5,42 @@
 > 历史随旧仓封存，里程碑以本文件为准。版本号唯一事实源：`fuguoai_config/logger.py`
 > 的 `SERVER_VERSION`，与 `git tag`（`v1.2.0` 起）对应。
 
-## Unreleased
+## v1.3.1 — OTA 租户灰度与知识库命中质量修复（2026-12-16）
 
-> 待下一版本收录。以下为 12-16 累积（commit `930019c`），均为默认关/纯观测或已真机验证的向后兼容改动。
+> 以下为 12-16 累积，均为向后兼容改动；全量测试与 HEAD 基线同为
+> 26 failed / 13 errors（本机无服务端到端用例 + 历史红项），本批改动未新增回归。
+
+### OTA：下载端口修复 + 租户选包 + 灰度白名单
+- `fuguoai_core/api/ota_handler.py`：新增 `_firmware_download_base()`，显式 `ota.download_base`
+  优先，未配置时用 `server.http_port`（8002）拼下载 URL，修复借 `vision_explain`（8000）
+  造成设备下载 404/超时的端口错配。
+- OTA 响应新增租户/灰度上下文：设备经 `resolve_tenant_id()` 解析租户，优先选
+  `data/bin/{tenant}/` 专属固件，未命中回落根目录通用包；`ota.gray_devices` 为空时全放行
+  （零行为变化），非空时仅命中设备拿到固件。响应缓存键纳入 tenant/gray，灰度切换即时生效。
+- `fuguoai_core/http_server.py` + `handle_download()`：下载路由支持 `{tenant}/{filename}.bin`
+  子路径；租户名白名单校验 + 路径逐段校验 + realpath 前缀校验，防 `../` 穿越。
+- `tests/test_ota_tenant_gray.py`：新增 19 项回归（端口/显式基址/模板占位/租户名防穿越/
+  版本排序/租户优先与根目录兜底/灰度未命中/映射 default），并接入 pytest 全量集。
+
+### BrandKB：命中质量与热更新闭环
+- `config.yaml` + `tests/test_config_effectiveness_gate.py`：检索阈值从 `0.0/0.0`
+  改为 `min_score=0.5`、`rel_gap=0.15`，堵住“你好啊也强塞 top3 噪声”导致答非所问。
+- `fuguoai_core/utils/brand_kb.py`：单例新增 embedding 配置指纹；指纹变化即重建实例
+  并关闭旧 executor，修复“首建 local、数据向量 local-st → retrieve 全跳过”的半热更事故。
+- `fuguoai_core/api/brand_kb_routes.py`：新增只读
+  `GET /api/v1/admin/brand-kb/runtime?query=&tenant_id=`，回当前实例 enabled/embedding/
+  阈值与真实命中，堵住“HTTP 自检命中但对话没注入”的盲区。
+- `fuguoai_core/connection.py`：BrandKB 初始化失败改为显式 warning；新增只读
+  `[brand-inject] tid/chars/enabled/emb` 诊断日志，区分常驻 core 与长尾真命中。
+- `tests/test_brand_kb_tenant.py`：新增单例 embedding 变化重建、阈值热刷不重建的回归。
+
+### 测试工程修复
+- `tests/test_agent_config_ownership.py`：缺 JWT secret 时用 `pytest.skip()` 标准跳过，
+  不再在收集阶段 `sys.exit(0)` 打断整套 pytest。
+- `tests/test_networked_reminder_mirror.py`：`store.list()` 按 `next_fire_at` 排序，
+  rid 断言改为“本次 rid 在列表中”，消除同设备存量提醒导致的顺序相关假红。
+
+> 以下为 12-16 累积（commit `930019c`），均为默认关/纯观测或已真机验证的向后兼容改动。
 
 ### TTS 断句首包/段间折中（真机验证）
 - `fuguoai_core/providers/tts/base.py`：新增 `first_sentence_min_chars` 首句强边界字数门槛（默认 1＝零行为变化；生产配置 10 生效）。短首句不再单独先播造成段间静默，同时保留快首包。真机 d960 连续 7 轮：稳态首包 1.124s → 0.874s（−22.2%），段间无 2.4–2.8s 静默。

@@ -84,3 +84,37 @@ def test_connection_wiring_anchor():
     tool = (root / "fuguoai_plugins" / "functions" / "search_brand_kb.py").read_text(encoding="utf-8")
     assert "render_core(tenant_id=_tid)" in conn
     assert "bkb.retrieve(question, tenant_id=_tid)" in tool
+
+
+def test_singleton_rebuilds_when_embedding_config_changes(monkeypatch):
+    """12-16 事故锁：单例不能只热刷阈值，embedding 变了必须重建。
+
+    旧实现首建若为 local（HTTP 路由空配置抢先），之后数据向量是 local-st，
+    retrieve 因 emb_type 不匹配全跳过——知识库 40 条，模型一条用不上。
+    """
+    import fuguoai_core.utils.brand_kb as mod
+
+    class _Emb:
+        def __init__(self, key):
+            self.type_key = key
+
+        def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(mod, "_brand_kb", None)
+    monkeypatch.setattr(mod, "_brand_kb_emb_sig", None)
+    monkeypatch.setattr(mod, "create_embedding_instance", lambda t, c: _Emb(t))
+
+    a = mod.get_brand_kb({"BrandKB": {"enabled": True, "embedding": {"type": "local"}}})
+    assert a._emb_type == "local"
+
+    b = mod.get_brand_kb({"BrandKB": {"enabled": True, "embedding": {"type": "local-st"}}})
+    assert b is not a, "embedding 配置变化必须重建单例"
+    assert b._emb_type == "local-st"
+
+    c = mod.get_brand_kb({"BrandKB": {
+        "enabled": True, "min_score": 0.5, "rel_gap": 0.15,
+        "embedding": {"type": "local-st"},
+    }})
+    assert c is b, "embedding 未变时只热刷标量，不重复建实例"
+    assert c.min_score == 0.5 and c.rel_gap == 0.15

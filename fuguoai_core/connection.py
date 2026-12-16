@@ -1497,8 +1497,11 @@ class ConnectionHandler:
         try:
             from fuguoai_core.utils.brand_kb import get_brand_kb
             self.brand_kb = get_brand_kb(self.config)
-        except Exception:
+        except Exception as _bkb_err:
             self.brand_kb = None
+            setup_logging().bind(tag=TAG).warning(
+                f"BrandKB 初始化失败，本连接知识注入关闭: {_bkb_err}"
+            )
         if not hasattr(self, "_ab_bucket"):
             self._ab_bucket = "A"
         if modules.get("intent", None) is not None:
@@ -2081,6 +2084,13 @@ class ConnectionHandler:
                         _render(query, tenant_id=_tid)
                         if callable(_render)
                         else _bkb.render_core(tenant_id=_tid)
+                    )
+                    # 只读诊断：区分“core 常驻”与“长尾真命中”。12-16 事故里
+                    # HTTP 自检能命中但对话 brand=0.000，必须看活连接注入长度。
+                    self.logger.bind(tag=TAG).info(
+                        f"[brand-inject] tid={_tid} chars={len(brand_block or '')} "
+                        f"enabled={getattr(_bkb, 'enabled', None)} "
+                        f"emb={getattr(_bkb, '_emb_type', None)}"
                     )
                     if brand_block:
                         memory_str = (

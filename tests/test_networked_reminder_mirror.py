@@ -296,7 +296,8 @@ def test_create_writes_rid_into_mirror():
         assert t is not None and t.get("rid"), "create 应把 rid 写入镜像条目"
         store = nr.get_networked_reminder_store()
         items = store.list("devRid")
-        assert items and items[0]["rid"] == t["rid"], "镜像 rid 应与云端提醒 rid 一致"
+        # store.list 按 next_fire_at 排序，同设备可能已有存量提醒；断言本次 rid 在列表中即可
+        assert any(item.get("rid") == t["rid"] for item in items), "镜像 rid 应与云端提醒 rid 一致"
     finally:
         _clear_fakes()
 

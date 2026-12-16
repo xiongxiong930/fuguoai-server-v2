@@ -572,12 +572,14 @@ class SimpleHttpServer:
                                 "/fuguoai/ota/", self.ota_handler.handle_options
                             ),
                             # 下载接口，仅提供 data/bin/*.bin 下载
+                            # {filename:.*} 允许 "tenant/xxx.bin" 子路径（租户固件）；
+                            # 安全由 handle_download 内逐段白名单 + realpath 前缀校验兜底。
                             web.get(
-                                "/fuguoai/ota/download/{filename}",
+                                "/fuguoai/ota/download/{filename:.*}",
                                 self.ota_handler.handle_download,
                             ),
                             web.options(
-                                "/fuguoai/ota/download/{filename}",
+                                "/fuguoai/ota/download/{filename:.*}",
                                 self.ota_handler.handle_options,
                             ),
                         ]
