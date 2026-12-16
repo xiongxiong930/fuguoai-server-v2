@@ -7,7 +7,19 @@
 
 ## Unreleased
 
-> 待下一版本收录。
+> 待下一版本收录。以下为 12-16 累积（commit `930019c`），均为默认关/纯观测或已真机验证的向后兼容改动。
+
+### TTS 断句首包/段间折中（真机验证）
+- `fuguoai_core/providers/tts/base.py`：新增 `first_sentence_min_chars` 首句强边界字数门槛（默认 1＝零行为变化；生产配置 10 生效）。短首句不再单独先播造成段间静默，同时保留快首包。真机 d960 连续 7 轮：稳态首包 1.124s → 0.874s（−22.2%），段间无 2.4–2.8s 静默。
+- `fuguoai_core/utils/tts.py`：`_GLOBAL_TTS_TUNING` 注入该 key，确保顶层配置真正落到 provider 实例（历史坑：顶层调参只写在 config.yaml 而实例只读子段，从未生效）。
+- `tests/test_tts_segment.py` 扩至 28 用例（新增 2 例锁门槛开关）、`tests/test_config_effectiveness_gate.py` 验配置落实例。
+
+### 默认关的自进化 / 可观测模块（零行为变化）
+- `fuguoai_core/utils/memory_control.py`：自然语言记忆控制意图识别（MemCtrl 对标，skip/withhold/forget 三态），默认关、纯规则零 token、后台线程、**只识别不执行**；挂 `implicit_feedback.py`。
+- `fuguoai_core/utils/false_premise_guard.py`：假前提拒答防御层，默认关、system prompt 追加、幂等、零额外 LLM 调用；挂 `connection.py:change_system_prompt` 收敛点。
+- `fuguoai_core/websocket_server.py`：WS 鉴权拒绝 metric `fuguoai_ws_auth_rejected_total{reason=...}`，固定枚举 label 不含 device_id，不放宽任何鉴权规则。
+- `config.yaml`：`memory_control` / `false_premise_guard` 两开关均默认 `false`。
+- 回归：新增 4 组测试，全套 39 passed；语法编译 OK。
 
 ## v1.3.0 — 高并发解耦分片 + 音色自然化 + 配置热切 + 自进化能力（2026-11-30）
 
