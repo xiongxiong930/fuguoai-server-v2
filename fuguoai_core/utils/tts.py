@@ -39,6 +39,7 @@ _GLOBAL_TTS_TUNING = (
     "tts_segment_max_chars",
     "first_comma_boundary",
     "first_comma_min_seg",
+    "first_sentence_min_chars",
     "tts_audio_send_delay",
 )
 

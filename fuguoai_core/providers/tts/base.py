@@ -133,8 +133,16 @@ class TTSProviderBase(ABC):
         self.first_comma_boundary = (
             bool(config.get("first_comma_boundary", True)) if config else True
         )
+        # 首句【弱边界】最小字数门槛，默认 4（保持既有行为）。
         self.first_comma_min_seg = (
             int(config.get("first_comma_min_seg", 4)) if config else 4
+        )
+        # 首句【强边界】最小字数门槛，默认 1=不设门槛（原有强边界无条件切的
+        # 行为完全不变）。12-16：config 顶层设 first_sentence_min_chars=10 让首句
+        # 攒到约 19-23 字再切，播放覆盖后段合成 → 消除"能，我好好说"(6字)单独
+        # 先播造成的段间静默 2.4-2.8s，同时首包仍快。仅需要时配置开启。
+        self.first_sentence_min_chars = (
+            int(config.get("first_sentence_min_chars", 1)) if config else 1
         )
         self.tts_stop_request = False
         self.processed_chars = 0
@@ -971,10 +979,17 @@ class TTSProviderBase(ABC):
             if first_weak != -1 and first_weak >= min_seg:
                 last_punct_pos = first_weak
             else:
+                # 12-16：强边界受 first_sentence_min_chars 门槛约束（默认1=不挡，
+                # 原有行为不变）。配置 10 后首句"能，我好好说。"(6字)不再命中句号
+                # 就先播，而是攒到约 19-23 字再切，播放覆盖后段合成 → 消除段间
+                # 静默 2.4-2.8s，首包仍快。
+                strong_min = getattr(self, "first_sentence_min_chars", 1)
                 for punct in self.first_sentence_punctuations:
                     pos = current_text.rfind(punct)
-                    if (pos != -1 and last_punct_pos == -1) or (
-                        pos != -1 and pos < last_punct_pos
+                    if (
+                        pos != -1
+                        and pos + 1 >= strong_min
+                        and (last_punct_pos == -1 or pos < last_punct_pos)
                     ):
                         last_punct_pos = pos
         else:

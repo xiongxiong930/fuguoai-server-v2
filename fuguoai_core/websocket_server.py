@@ -60,6 +60,19 @@ _OFFLINE_GRACE_SECONDS = 60
 _OFFLINE_SCAN_INTERVAL = 30
 
 
+def _auth_reject_category(reason: str) -> str:
+    """鉴权拒绝原因 → 固定枚举 label（避免把 device_id 当 label 造成高基数）。
+
+    仅用于 /metrics 聚合观测，不影响放行/拒绝判定。未知原因统一 other。
+    """
+    r = str(reason)
+    if "Bound device requires token" in r:
+        return "bound_no_token"
+    if "Invalid token" in r or "Invalid or unbound" in r:
+        return "invalid_token"
+    return "other"
+
+
 def _safe_headers(headers) -> dict:
     """把 websockets 的 Headers 安全转成小写 dict。
 
@@ -238,11 +251,21 @@ class WebSocketServer:
             # 原始值、是否有 token、客户端 IP 和具体原因（不含 token 本身）。
             try:
                 _h = _safe_headers(websocket.request.headers)
+                _reason = str(e)
                 self.logger.bind(tag=TAG).warning(
                     f"WS鉴权拒绝: device_id={_h.get('device-id')!r} "
                     f"client_id={_h.get('client-id')!r} role={_h.get('x-role')!r} "
                     f"has_token={bool(_h.get('authorization'))} "
-                    f"ip={websocket.remote_address} reason={e}"
+                    f"ip={websocket.remote_address} reason={_reason}"
+                )
+                # 可观测：拒绝原因按固定分类计数，/metrics 直接可读。
+                # 12-15 深圳设备重连丢 token 被拒 8 次只能翻日志才发现 ——
+                # 这里让"绑定设备缺 token"成为可告警信号，不放宽任何鉴权规则。
+                # reason 用固定枚举避免 device_id 高基数；具体设备从上面日志查。
+                METRICS.inc(
+                    "fuguoai_ws_auth_rejected_total",
+                    labels={"reason": _auth_reject_category(_reason)},
+                    help_text="WS 鉴权拒绝次数（reason: bound_no_token/invalid_token/other）",
                 )
             except Exception:
                 pass

@@ -247,6 +247,15 @@ def _consume(conn, config, bucket, dev, score_val, names, q):
     except Exception:
         pass
 
+    # ── 自然语言记忆控制指令层（卡位 C）：识别"别记/忘掉/暂时别提"。
+    #    后台线程、受 memory_control.enabled 门控（默认关）、零 token、异常全吞。
+    #    只识别产出意图，**不执行删除/挂起**（守先别固，待确认后再接 Enforcement）。
+    try:
+        from fuguoai_core.utils.memory_control import record as _record_mc
+        _record_mc(config, dev, q)
+    except Exception:
+        pass
+
     try:
         conn.logger.bind(tag=TAG).info(
             f"[IMPLICIT] bucket={bucket} score={score_val:.2f} signals={names} q='{(q or '')[:40]}'"

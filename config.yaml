@@ -702,6 +702,17 @@ global_experience:
 correction_loop:
   enabled: false            # 总开关：false=不提取纠错候选
 
+# 自然语言记忆控制指令层（卡位C子项，对标 MemCtrl）：识别"别记/忘掉/暂时别提"。
+# ★ 只识别产出意图 + 计数，绝不直接删/改记忆数据（守先别固，待确认后再接 Enforcement）。
+# 零 token（纯规则）+ 零延迟（后台线程）。默认关闭。
+memory_control:
+  enabled: false            # true=识别口语控制指令；false=完全不识别、零行为变化
+
+# 假前提拒答防御层：用户用"你是不是答应过我/还记得上次…吗"预设事实时，
+# 不顺着认下未证实的前提。纯 system prompt 追加、零额外 LLM 调用、默认关。
+false_premise_guard:
+  enabled: false            # true=system prompt 末尾追加事实核验指令；false=零行为变化
+
 # L5 可信自演化沙盒（11月范式·卡位A）：用户划边界内的机制修订提议，可审计可回滚。
 # 默认全关；propose 只生成 status=proposed/auto_applied=false 提案，apply 恒拒绝（框架阶段）。
 # boundaries 未声明的 (mechanism,param) 一律拒绝；提案值必须落在 min/max 内。

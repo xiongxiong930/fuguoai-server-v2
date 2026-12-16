@@ -1573,6 +1573,14 @@ class ConnectionHandler:
             asyncio.run_coroutine_threadsafe(self.func_handler._initialize(), self.loop)
 
     def change_system_prompt(self, prompt):
+        # 假前提拒答防御层（默认关）：所有 prompt 设置的唯一收敛点（初始化/热切/
+        # 角色切换都经此），按开关在末尾追加"不顺着未证实前提回答"指令。
+        # 纯字符串追加、零额外 LLM 调用、幂等（重复调用不会叠加）。
+        try:
+            from fuguoai_core.utils.false_premise_guard import apply as _fpg_apply
+            prompt = _fpg_apply(self.config, prompt)
+        except Exception:
+            pass
         self.prompt = prompt
         self.dialogue.update_system_message(self.prompt)
 

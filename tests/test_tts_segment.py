@@ -178,6 +178,31 @@ def test_first_sentence_short_comma_waits_for_period():
     check("短首句逗号靠前后仍等句号'嗯，好的'", r == "嗯，好的", f"实际 {r!r}")
 
 
+def test_first_sentence_min_chars_default_keeps_old_behavior():
+    """默认 first_sentence_min_chars=1：短首句仍按旧行为立即 flush（零行为变化）。"""
+    p = make_provider()
+    assert p.first_sentence_min_chars == 1, "默认必须是 1，否则线上行为会被悄悄改变"
+    feed(p, "能，我好好说。")
+    r = p._get_segment_text()
+    check("默认门槛下短首句'能，我好好说'仍立即切出", r == "能，我好好说", f"实际 {r!r}")
+
+
+def test_first_sentence_min_chars_10_waits_for_longer_segment():
+    """配置 10：短首句不再单独先播，攒到后段一起切（消除段间静默且首包仍快）。"""
+    p = make_provider()
+    p.first_sentence_min_chars = 10
+    feed(p, "能，我好好说。")
+    r1 = p._get_segment_text()
+    check("配置10时短首句不单独 flush(返回None继续累积)", r1 is None, f"实际 {r1!r}")
+    feed(p, "刚才那句确实太急了，我慢慢讲。")
+    r2 = p._get_segment_text()
+    check(
+        "配置10时首段合并到约20字再切(覆盖后段合成)",
+        isinstance(r2, str) and len(r2) >= 10 and "能，我好好说" in r2,
+        f"实际 {r2!r} len={len(r2) if r2 else 0}",
+    )
+
+
 def test_first_comma_boundary_disabled_uses_period():
     """开关关闭时回退原行为：首句等整句末句号"""
     p = make_provider()
@@ -257,6 +282,8 @@ def main():
     test_no_deadloop_on_repeated_calls()
     test_first_sentence_comma_boundary_flushes_early()
     test_first_sentence_short_comma_waits_for_period()
+    test_first_sentence_min_chars_default_keeps_old_behavior()
+    test_first_sentence_min_chars_10_waits_for_longer_segment()
     test_first_comma_boundary_disabled_uses_period()
     test_short_sentences_merge_when_min_chars_set()
     test_merge_respects_max_window()
