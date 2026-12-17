@@ -5,6 +5,16 @@
 > 历史随旧仓封存，里程碑以本文件为准。版本号唯一事实源：`fuguoai_config/logger.py`
 > 的 `SERVER_VERSION`，与 `git tag`（`v1.2.0` 起）对应。
 
+## v1.3.2 — OTA 探测地址公网化与 2.4.1 发布（2026-12-17）
+
+- `fuguoai_core/api/ota_handler.py`：`GET /fuguoai/ota/` 的 `ota` 字段改用
+  `_firmware_download_base()`，与 POST 下发的固件 URL 同源；修复对外探测返回
+  容器内网 `172.17.0.x:8002` 导致工厂误用。POST 选包逻辑不变。
+- 运维发布：生产与 canary 均上传 `data/bin/wha103_2.4.1.bin`（SHA256
+  `47992a20b06a5e9bab9ce78396068f4e9c281a97fb3f4553103fe13acbfd2dff`）。
+  实测 `device-version=2.3.9` 返回 2.4.1 下载地址，公网下载校验一致；
+  `device-version=2.4.1` 返回无更新，符合严格版本递增语义。
+
 ## v1.3.1 — OTA 租户灰度与知识库命中质量修复（2026-12-16）
 
 > 以下为 12-16 累积，均为向后兼容改动；全量测试与 HEAD 基线同为

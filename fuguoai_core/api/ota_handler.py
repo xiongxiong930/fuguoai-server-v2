@@ -406,7 +406,7 @@ class OTAHandler(BaseHandler):
             payload = {
                 "name": "复果AI",
                 "websocket": self._websocket_address(local_ip, ws_port),
-                "ota": f"http://{local_ip}:{int(server.get('http_port', 8002))}/fuguoai/ota/",
+                "ota": f"{_firmware_download_base(self.config)}/fuguoai/ota/",
             }
             response = web.Response(
                 text=json.dumps(payload, ensure_ascii=False),
