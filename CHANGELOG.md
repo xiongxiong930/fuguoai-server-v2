@@ -5,6 +5,15 @@
 > 历史随旧仓封存，里程碑以本文件为准。版本号唯一事实源：`fuguoai_config/logger.py`
 > 的 `SERVER_VERSION`，与 `git tag`（`v1.2.0` 起）对应。
 
+## v1.3.4 — OTA 设备 ID 归一化修复（2026-12-18）
+
+- `fuguoai_core/api/ota_handler.py`：OTA 的租户解析、灰度判定、响应缓存键统一走
+  `normalize_device_id()`。修复固件以小写带冒号 MAC（`f8:5b:...`）请求 OTA 时，
+  灰度名单以大写无冒号登记而不命中，设备拿到空 URL 不升级的问题；同一物理设备
+  的 MAC 大小写/冒号形态现在收敛到同一 key。
+- `[ota-check]` 日志同时打印原始与归一化 device id，便于定位形态差异。
+- `tests/test_ota_tenant_gray.py`：新增两种带冒号 MAC 的归一化回归用例。
+
 ## v1.3.3 — OTA 请求可观测与测试设备灰度（2026-12-18）
 
 - `fuguoai_core/api/ota_handler.py`：新增 `[ota-check]` 与 `[ota-download]` 只读日志，

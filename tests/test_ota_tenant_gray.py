@@ -129,6 +129,18 @@ def main():
     t, gray = hg._tenant_and_gray("D2")
     check("非白名单→拒固件、租户=hepingli", (t, gray) == ("hepingli", False), f"{t} {gray}")
 
+    # 固件 OTA 头的小写带冒号 MAC 必须与小程序侧大写无冒号收敛到同一设备
+    cfg_mac = {
+        "server": {"http_port": 8002},
+        "ota": {"gray_devices": ["F85B1B50D960"]},
+        "BrandKB": {"device_tenant_map": {"f85b1b50d960": "hepingli"}},
+    }
+    hm = OTAHandler(cfg_mac)
+    t, gray = hm._tenant_and_gray("f8:5b:1b:50:d9:60")
+    check("小写带冒号MAC归一化后命中灰度与租户", (t, gray) == ("hepingli", True), f"{t} {gray}")
+    t, gray = hm._tenant_and_gray("F8:5B:1B:50:D9:60")
+    check("大写带冒号MAC归一化后命中灰度与租户", (t, gray) == ("hepingli", True), f"{t} {gray}")
+
     # default 映射转空
     cfg_def = {"server": {"http_port": 8002}, "BrandKB": {"device_tenant_map": {"D3": "default"}}}
     check("default 映射转空目录", OTAHandler(cfg_def)._tenant_and_gray("D3") == ("", True))

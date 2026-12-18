@@ -21,7 +21,7 @@ from aiohttp import web
 
 from fuguoai_core.api.base_handler import BaseHandler
 from fuguoai_core.auth import AuthManager
-from fuguoai_core.utils.util import get_local_ip, get_vision_url
+from fuguoai_core.utils.util import get_local_ip, get_vision_url, normalize_device_id
 
 LOG = __name__
 
@@ -229,11 +229,15 @@ class OTAHandler(BaseHandler):
         - 灰度默认关闭（gray 段缺失/空白名单）→ gray_ok=True，零行为变化；
           开启时只有白名单内的 device_id 拿到固件，其余设备判定无更新。
         """
+        # 固件 OTA 头里的 Device-Id 可能是「小写带冒号」（f8:5b:...），
+        # 小程序/管理端是「大写无冒号」；统一归一化后再判租户与灰度，避免
+        # 同一物理设备因 ID 形态不同被误挡在灰度外或落到 default 知识库。
+        normalized = normalize_device_id(device_id)
         tenant = ""
         try:
             from fuguoai_core.utils.brand_kb import resolve_tenant_id
 
-            tenant = resolve_tenant_id(self.config, device_id) or ""
+            tenant = resolve_tenant_id(self.config, normalized) or ""
         except Exception:  # noqa: BLE001
             tenant = ""
         if tenant == "default":
@@ -243,7 +247,9 @@ class OTAHandler(BaseHandler):
         gray_devices = ota.get("gray_devices") or []
         if not isinstance(gray_devices, (list, tuple, set)):
             gray_devices = []
-        gray_ok = (not gray_devices) or (device_id in gray_devices)
+        normalized_gray = {normalize_device_id(item) for item in gray_devices if isinstance(item, str)}
+        normalized_gray.discard("")
+        gray_ok = (not normalized_gray) or (normalized in normalized_gray)
         return tenant, bool(gray_ok)
 
     def _build_mqtt_section(self, device_id: str, model: str) -> Optional[dict]:
@@ -343,13 +349,14 @@ class OTAHandler(BaseHandler):
             # 租户/灰度纳入上下文：租户决定选哪个固件目录，灰度决定给不给固件。
             # 默认无映射(tenant="")+空白名单(gray_ok=True) → 与旧行为完全一致。
             tenant, gray_ok = self._tenant_and_gray(device_id)
-            cache_key = f"{device_id}|{model}|{version}|t:{tenant}|g:{int(gray_ok)}"
+            normalized_id = normalize_device_id(device_id)
+            cache_key = f"{normalized_id}|{model}|{version}|t:{tenant}|g:{int(gray_ok)}"
             # affinity 开启时，把归属节点纳入缓存键：归属迁移/重分配后地址立即生效，
             # 不会在 60s 内继续下发旧节点地址。关闭时键不变，零行为变化。
             try:
                 from fuguoai_core.utils.device_affinity import enabled as _aff_enabled, resolve as _aff_resolve
                 if _aff_enabled():
-                    cache_key += "|aff:" + str(_aff_resolve(device_id) or "none")
+                    cache_key += "|aff:" + str(_aff_resolve(normalized_id) or "none")
             except Exception:
                 pass
             now = time.time()
@@ -383,8 +390,9 @@ class OTAHandler(BaseHandler):
                 payload["firmware"]["url"] = url
 
             self.logger.bind(tag=LOG).info(
-                f"[ota-check] device={device_id} client={client_id} model={model} "
-                f"version={version} tenant={tenant or '-'} gray={int(gray_ok)} "
+                f"[ota-check] device={device_id} normalized={normalized_id} "
+                f"client={client_id} model={model} version={version} "
+                f"tenant={tenant or '-'} gray={int(gray_ok)} "
                 f"chosen={chosen_version} url={url or '-'}"
             )
 
