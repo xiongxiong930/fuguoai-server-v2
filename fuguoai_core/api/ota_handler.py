@@ -237,7 +237,11 @@ class OTAHandler(BaseHandler):
         try:
             from fuguoai_core.utils.brand_kb import resolve_tenant_id
 
+            # 映射表历史 key 可能是原始形态（如 D2 / 大写 MAC），先查归一化；
+            # resolve_tenant_id 未命中会返回 "default"，此时再回落原始 ID。
             tenant = resolve_tenant_id(self.config, normalized) or ""
+            if (not tenant or tenant == "default") and normalized != device_id:
+                tenant = resolve_tenant_id(self.config, device_id) or ""
         except Exception:  # noqa: BLE001
             tenant = ""
         if tenant == "default":

@@ -5,6 +5,12 @@
 > 历史随旧仓封存，里程碑以本文件为准。版本号唯一事实源：`fuguoai_config/logger.py`
 > 的 `SERVER_VERSION`，与 `git tag`（`v1.2.0` 起）对应。
 
+## v1.3.5 — OTA 租户映射兼容修复（2026-12-18）
+
+- `fuguoai_core/api/ota_handler.py`：归一化查租户时若 `resolve_tenant_id()` 返回
+  `default`（表示归一化 key 未命中），再回落原始 device id 查一次静态映射，
+  兼容历史 `device_tenant_map` 使用原始大写/带冒号 key 的配置；回归测试全绿。
+
 ## v1.3.4 — OTA 设备 ID 归一化修复（2026-12-18）
 
 - `fuguoai_core/api/ota_handler.py`：OTA 的租户解析、灰度判定、响应缓存键统一走
