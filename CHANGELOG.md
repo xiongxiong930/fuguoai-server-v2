@@ -5,6 +5,14 @@
 > 历史随旧仓封存，里程碑以本文件为准。版本号唯一事实源：`fuguoai_config/logger.py`
 > 的 `SERVER_VERSION`，与 `git tag`（`v1.2.0` 起）对应。
 
+## v1.3.3 — OTA 请求可观测与测试设备灰度（2026-12-18）
+
+- `fuguoai_core/api/ota_handler.py`：新增 `[ota-check]` 与 `[ota-download]` 只读日志，
+  记录 device/model/version/tenant/gray/chosen/url 及下载文件与远端地址；用于定位
+  旧固件是否真的请求到 OTA、是否被灰度挡住、是否开始下载。
+- 生产与 canary 的 `ota.gray_devices` 仅放测试设备 `f85b1b50d960` 的大小写与
+  带冒号 MAC 三种写法；其余设备返回空 URL，避免 2.4.1 被现场全量触发。
+
 ## v1.3.2 — OTA 探测地址公网化与 2.4.1 发布（2026-12-17）
 
 - `fuguoai_core/api/ota_handler.py`：`GET /fuguoai/ota/` 的 `ota` 字段改用

@@ -382,6 +382,12 @@ class OTAHandler(BaseHandler):
                 payload["firmware"]["version"] = chosen_version
                 payload["firmware"]["url"] = url
 
+            self.logger.bind(tag=LOG).info(
+                f"[ota-check] device={device_id} client={client_id} model={model} "
+                f"version={version} tenant={tenant or '-'} gray={int(gray_ok)} "
+                f"chosen={chosen_version} url={url or '-'}"
+            )
+
             self._response_cache[cache_key] = (time.time(), dict(payload))
             response = web.Response(
                 text=json.dumps(payload, separators=(",", ":")),
@@ -445,6 +451,10 @@ class OTAHandler(BaseHandler):
                 raise web.HTTPForbidden(text="forbidden")
             if not os.path.isfile(target):
                 raise web.HTTPNotFound(text="file not found")
+            self.logger.bind(tag=LOG).info(
+                f"[ota-download] file={rel} remote={request.remote} "
+                f"size={os.path.getsize(target)}"
+            )
             response: web.StreamResponse = web.FileResponse(path=target)
         except web.HTTPError as err:
             response = err
