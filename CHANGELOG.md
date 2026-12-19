@@ -5,6 +5,20 @@
 > 历史随旧仓封存，里程碑以本文件为准。版本号唯一事实源：`fuguoai_config/logger.py`
 > 的 `SERVER_VERSION`，与 `git tag`（`v1.2.0` 起）对应。
 
+## v1.3.6 — OTA 租户级灰度与 2.6.2 发布（2026-12-19）
+
+- `fuguoai_core/api/ota_handler.py`：新增 `ota.gray_tenants` 租户级灰度名单。与
+  `gray_devices` 为「或」关系——设备 ID 命中设备名单、或其租户命中租户名单即放行
+  OTA；两个名单都空时仍全放行（零行为变化）。租户解析复用既有 `resolve_tenant_id`
+  （动态映射优先，绑定时自动写入 device→tenant），因此甲方小程序绑定的设备自动
+  纳入租户灰度，无需逐台登记 device_id。
+- `tests/test_ota_tenant_gray.py`：新增 7 个用例（租户命中/未命中/未映射拒绝/两名单
+  或关系/双空全放行），专项 30 passed；全量回归对比基线无新增失败。
+- 运维发布：生产上传 `data/bin/wha103_2.6.2.bin`（SHA256
+  `6b1bf272b8ad89439add9a15995c3994487af7c058aa06550dc88045e76a4e2f`），删除
+  2.4.1/2.4.3；生产 `ota.gray_tenants=[hepingli]`。c330 从 2.2.6 直升 2.6.2，
+  下载/重启/握手 `fw_version=2.6.2`/对话全链路实测闭环。
+
 ## v1.3.5 — OTA 租户映射兼容修复（2026-12-18）
 
 - `fuguoai_core/api/ota_handler.py`：归一化查租户时若 `resolve_tenant_id()` 返回

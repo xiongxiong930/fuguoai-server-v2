@@ -145,6 +145,35 @@ def main():
     cfg_def = {"server": {"http_port": 8002}, "BrandKB": {"device_tenant_map": {"D3": "default"}}}
     check("default 映射转空目录", OTAHandler(cfg_def)._tenant_and_gray("D3") == ("", True))
 
+    # ---- 5) 租户级灰度 gray_tenants（12-19）----
+    # 租户名单命中 → 该租户所有设备放行，无需逐台登记 device_id
+    cfg_gt = {
+        "server": {"http_port": 8002},
+        "ota": {"gray_tenants": ["hepingli"]},
+        "BrandKB": {"device_tenant_map": {"D-HP": "hepingli", "D-OTHER": "other"}},
+    }
+    hgt = OTAHandler(cfg_gt)
+    t, gray = hgt._tenant_and_gray("D-HP")
+    check("租户级灰度命中→放行(hepingli所有设备)", (t, gray) == ("hepingli", True), f"{t} {gray}")
+    t, gray = hgt._tenant_and_gray("D-OTHER")
+    check("租户级灰度未命中→拒固件", (t, gray) == ("other", False), f"{t} {gray}")
+    t, gray = hgt._tenant_and_gray("D-UNMAPPED")
+    check("未映射设备(default)在租户灰度开启时被拒", (t, gray) == ("", False), f"{t} {gray}")
+
+    # 设备级与租户级「或」关系：两个名单都在，命中任一即放行
+    cfg_both = {
+        "server": {"http_port": 8002},
+        "ota": {"gray_devices": ["D-DEV"], "gray_tenants": ["hepingli"]},
+        "BrandKB": {"device_tenant_map": {"D-HP": "hepingli", "D-OTHER": "other"}},
+    }
+    hb = OTAHandler(cfg_both)
+    check("或关系:设备命中放行", hb._tenant_and_gray("D-DEV")[1] is True)
+    check("或关系:租户命中放行", hb._tenant_and_gray("D-HP")[1] is True)
+    check("或关系:都不命中拒绝", hb._tenant_and_gray("D-OTHER")[1] is False)
+
+    # 两个名单都空 → 全放行（零行为变化，回归保护）
+    check("两名单都空→全放行", OTAHandler({"server": {"http_port": 8002}, "ota": {"gray_devices": [], "gray_tenants": []}})._tenant_and_gray("ANY")[1] is True)
+
     failed = [n for n, ok in _results if not ok]
     if failed:
         print(f"\n❌ {len(failed)}/{len(_results)} 用例失败:")

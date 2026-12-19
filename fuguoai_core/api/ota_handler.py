@@ -226,8 +226,9 @@ class OTAHandler(BaseHandler):
 
         返回 (tenant, gray_ok)：
         - tenant 走既有 resolve_tenant_id（动态映射优先，未命中 default）。
-        - 灰度默认关闭（gray 段缺失/空白名单）→ gray_ok=True，零行为变化；
-          开启时只有白名单内的 device_id 拿到固件，其余设备判定无更新。
+        - 灰度默认关闭（两个名单都缺失/空）→ gray_ok=True，零行为变化；
+          开启后 device_id 命中 gray_devices 或租户命中 gray_tenants 才放行，
+          两者是「或」关系，其余设备判定无更新。
         """
         # 固件 OTA 头里的 Device-Id 可能是「小写带冒号」（f8:5b:...），
         # 小程序/管理端是「大写无冒号」；统一归一化后再判租户与灰度，避免
@@ -253,7 +254,17 @@ class OTAHandler(BaseHandler):
             gray_devices = []
         normalized_gray = {normalize_device_id(item) for item in gray_devices if isinstance(item, str)}
         normalized_gray.discard("")
-        gray_ok = (not normalized_gray) or (normalized in normalized_gray)
+        # 租户级灰度：名单内租户的所有设备都放行，避免逐台登记 device_id。
+        # 与设备级名单是「或」关系：任一命中即放行；两者都空 = 全放行（零行为变化）。
+        gray_tenants = ota.get("gray_tenants") or []
+        if not isinstance(gray_tenants, (list, tuple, set)):
+            gray_tenants = []
+        tenant_gray = {str(x).strip() for x in gray_tenants if isinstance(x, str)}
+        tenant_gray.discard("")
+        has_gray = bool(normalized_gray) or bool(tenant_gray)
+        device_hit = normalized in normalized_gray
+        tenant_hit = bool(tenant and tenant in tenant_gray)
+        gray_ok = (not has_gray) or device_hit or tenant_hit
         return tenant, bool(gray_ok)
 
     def _build_mqtt_section(self, device_id: str, model: str) -> Optional[dict]:
