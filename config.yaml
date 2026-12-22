@@ -585,9 +585,16 @@ BrandKB:
   # 配 device_tenant_map 把设备 id 指到自己的租户（如 hepingli），知识条目才进该设备对话。
   tenant_id: default
   device_tenant_map: {}     # {"device-id": "hepingli"}，未命中走 tenant_id
+  # 小程序内容页公开读取白名单；默认空，避免跨租户暴露已发布文档。
+  public_content_tenants: []
   tool_triggers: []         # 追加到 search_brand_kb 门控的词；非 default 租户名自动并入
   embedding:
     type: local-st          # 与 FamilyRAG 同款本地 bge-small-zh-v1.5 语义向量（离线隐私）
+
+# 租户运行时配置：小程序通用壳按 AppID 拉品牌资源，新增客户不改代码包。
+TenantRuntime:
+  appid_map: {}
+  tenants: {}
 
 # 家庭客观事实知识库（FamilyRAG，维度⑤）：对话自动抽取家庭成员/宠物/习惯/日程等客观事实，
 # 真语义检索注入对话。embedding 用本地 bge-small-zh-v1.5（离线隐私，与 TourismKB/BrandKB 同款）；

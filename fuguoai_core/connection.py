@@ -1103,8 +1103,35 @@ class ConnectionHandler:
                     self._components_init_future = None
             return False
 
+    def _init_brand_kb(self):
+        """建立 BrandKB 单例引用；不依赖 read_config_from_api 私有配置路径。
+
+        12-21 事故根因：生产 read_config_from_api=false，_initialize_private_config_async
+        直接 return，旧实现只在那里赋 self.brand_kb。chat() 里却用
+        getattr(self, "brand_kb", None) 静默跳过，导致每轮 brand=0.000、无 [brand-inject]。
+        """
+        if getattr(self, "brand_kb", None) is not None:
+            return self.brand_kb
+        try:
+            from fuguoai_core.utils.brand_kb import get_brand_kb, resolve_tenant_id
+            self.brand_kb = get_brand_kb(self.config)
+            self.logger.bind(tag=TAG).info(
+                f"[brand-init] enabled={getattr(self.brand_kb, 'enabled', None)} "
+                f"emb={getattr(self.brand_kb, '_emb_type', None)} "
+                f"tid={resolve_tenant_id(self.config, self.device_id or '')}"
+            )
+        except Exception as _bkb_err:
+            self.brand_kb = None
+            self.logger.bind(tag=TAG).warning(
+                f"BrandKB 初始化失败，本连接知识注入关闭: {_bkb_err}"
+            )
+        return self.brand_kb
+
     def _initialize_components(self):
         try:
+            # 常规实例（read_config_from_api=false）和懒初始化都必须拿到 BrandKB，
+            # 否则 chat() 的每轮注入会被 getattr(..., None) 静默跳过。
+            self._init_brand_kb()
             if self.tts is None:
                 self.tts = self._initialize_tts()
             asyncio.run_coroutine_threadsafe(
@@ -1494,14 +1521,7 @@ class ConnectionHandler:
         except Exception:
             self.family_rag = None
         # 复果品牌知识库单例（brand_kb：core 每轮注入 + search_brand_kb 工具按需查，默认 disabled）
-        try:
-            from fuguoai_core.utils.brand_kb import get_brand_kb
-            self.brand_kb = get_brand_kb(self.config)
-        except Exception as _bkb_err:
-            self.brand_kb = None
-            setup_logging().bind(tag=TAG).warning(
-                f"BrandKB 初始化失败，本连接知识注入关闭: {_bkb_err}"
-            )
+        self._init_brand_kb()
         if not hasattr(self, "_ab_bucket"):
             self._ab_bucket = "A"
         if modules.get("intent", None) is not None:
@@ -1778,11 +1798,21 @@ class ConnectionHandler:
         # 或 device_tenant_map 后，租户名/自定义词自动并入 search_brand_kb 门控，
         # 否则用户问「和平里」时工具会被裁掉，长尾知识永远检索不到。
         bkb_extra = []
+        bkb_always = False
         try:
-            from fuguoai_core.utils.brand_kb import resolve_tool_triggers
+            from fuguoai_core.utils.brand_kb import (
+                resolve_tenant_id, resolve_tool_triggers,
+            )
             bkb_extra = resolve_tool_triggers(self.config, getattr(self, "device_id", ""))
+            _bkb_cfg = self.config.get("BrandKB", {}) or {}
+            _tid = resolve_tenant_id(self.config, getattr(self, "device_id", ""))
+            # 甲方租户实例（如 hepingli）的知识库就是主业务，工具必须常驻下发。
+            # 旧实现只把英文 tenant_id（hepingli）加进门控词，用户说中文“和平里”
+            # 时 search_brand_kb 仍被裁掉；默认租户仍按低频工具门控省 token。
+            bkb_always = bool(_bkb_cfg.get("enabled")) and bool(_tid) and _tid != "default"
         except Exception:
             bkb_extra = []
+            bkb_always = False
         used = set()
         try:
             for m in self.dialogue.dialogue:
@@ -1803,7 +1833,10 @@ class ConnectionHandler:
                     if name.startswith(_pfx):
                         kws = _pkws
                         break
-            _kws = (list(kws) + bkb_extra) if (name == "search_brand_kb" and bkb_extra) else kws
+            if name == "search_brand_kb" and bkb_always:
+                _kws = None  # 非默认租户常驻下发，不受关键词门控裁剪
+            else:
+                _kws = (list(kws) + bkb_extra) if (name == "search_brand_kb" and bkb_extra) else kws
             if _kws is None or name in used or any(k in ctx for k in _kws):
                 out.append(f)
         dropped = len(functions) - len(out)

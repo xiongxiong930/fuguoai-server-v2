@@ -29,11 +29,14 @@
 """
 
 import logging
+import os
+import re
 import threading
 
 from aiohttp import web
 
 from fuguoai_core.api.registry import register_routes
+from fuguoai_config.config_loader import get_project_dir
 from fuguoai_core.utils.config_holder import get_config
 from fuguoai_core.utils.tts import create_instance
 
@@ -231,6 +234,34 @@ async def handle_voices(request):
     return _add_cors(request, web.json_response({"ok": True, "voices": _KNOWN_VOICES}))
 
 
+# 和平里内容页朗读：静态预生成音频，避免每次点击都调用 /tts 重新合成计费。
+# 文件由 tools/gen_brand_audio.py 一次性生成到 data/brand_audio/<id>.mp3。
+_CONTENT_AUDIO_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _content_audio_path(item_id):
+    if not _CONTENT_AUDIO_RE.match(item_id or ""):
+        return None
+    root = os.path.realpath(os.path.join(get_project_dir(), "data", "brand_audio"))
+    path = os.path.realpath(os.path.join(root, item_id + ".mp3"))
+    if not path.startswith(root + os.sep):
+        return None
+    return path
+
+
+async def handle_content_audio(request):
+    path = _content_audio_path(request.match_info.get("item", ""))
+    if not path:
+        return _add_cors(request, _err(400, "invalid audio id"))
+    if not os.path.isfile(path):
+        return _add_cors(request, _err(404, "audio not found"))
+    resp = web.FileResponse(
+        path,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+    return _add_cors(request, resp)
+
+
 async def handle_options(request):
     return _add_cors(request, web.Response(status=204))
 
@@ -239,5 +270,6 @@ async def handle_options(request):
 def register(app):
     app.router.add_get("/api/v1/tts", handle_tts)
     app.router.add_get("/api/v1/voices", handle_voices)
+    app.router.add_get("/api/v1/brand-audio/{item}.mp3", handle_content_audio)
     app.router.add_options("/api/v1/tts", handle_options)
     app.router.add_options("/api/v1/voices", handle_options)
