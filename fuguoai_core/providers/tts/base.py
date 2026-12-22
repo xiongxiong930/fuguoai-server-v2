@@ -739,6 +739,13 @@ class TTSProviderBase(ABC):
             gap = now - prev
             if gap < 0 or gap > 60:  # 异常值/跨轮残留，丢弃
                 return
+            # 本轮最大段间隔：供隐式反馈把卡顿作为负向信号喂给 loop 判据
+            try:
+                cur = getattr(self.conn, "_tts_turn_max_gap", 0.0) or 0.0
+                if gap > cur:
+                    self.conn._tts_turn_max_gap = gap
+            except Exception:
+                pass
             from fuguoai_core.utils.metrics import METRICS
 
             METRICS.observe(
@@ -779,6 +786,11 @@ class TTSProviderBase(ABC):
                     self._tts_first_seg_mark_done = False
                     # 段间空窗观测：每轮重置上一段时间戳，避免跨轮误算间隔
                     self._tts_last_seg_deliver_ts = None
+                    # 本轮最大段间隔（供 loop 判据感知卡顿）；新一轮清零
+                    try:
+                        self.conn._tts_turn_max_gap = 0.0
+                    except Exception:
+                        pass
                 elif ContentType.TEXT == message.content_type:
                     self.tts_text_buff.append(message.content_detail)
                     # 循环抽取分段：单条 MIDDLE 可能携带大量文本，需全抽避免滞留。

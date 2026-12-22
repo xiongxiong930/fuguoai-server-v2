@@ -154,6 +154,18 @@ def on_new_user_turn(conn: Any, query: Optional[str], config: Optional[Dict[str,
             signals.append(("negation", -abs(float(cfg.get("negation_penalty", 1.2)))))
         if _hit(q, _POS_WORDS):
             signals.append(("positive", abs(float(cfg.get("positive_bonus", 0.8)))))
+        # ★ 语音卡顿信号（独立开关，默认关）：把本轮 TTS 最大段间隔作为负向
+        # 信号喂给 loop 判据，让 A/B 晋升能感知"哪个桶卡顿少"。只在 gap
+        # 明显超标时计入，避免正常段间隔抖动误判。不改现有信号语义。
+        try:
+            scfg = cfg.get("stutter_signal") or {}
+            if bool(scfg.get("enabled", False)):
+                max_gap = float(getattr(conn, "_tts_turn_max_gap", 0.0) or 0.0)
+                thr = float(scfg.get("gap_threshold", 2.0))
+                if max_gap >= thr:
+                    signals.append(("stutter", -abs(float(scfg.get("penalty", 1.2)))))
+        except Exception:
+            pass
 
         # 记录本轮问题，供下一轮判重复
         try:
