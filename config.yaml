@@ -657,6 +657,19 @@ FamilyRAG:
   embedding:
     type: local-st         # 本地 bge-small-zh-v1.5 真语义（离线隐私）
 
+# 语音参数自动落地安全护栏（默认关，人在回路）：独立于 ab_test（后者只改 LLM）。
+# 只有白名单语音参数可被 loop 改：tts_segment_min_chars / first_sentence_min_chars /
+# min_score / vad_silence_sec；每参数有 (min,max,max_step) 改幅上限，超幅拒绝。
+# 达标只产出"建议+审计"（proposed_pending_human），不自动生效；落地需人确认后显式调用。
+# exempt_devices 内设备永不接受自动落地。生产默认关，零行为变化。
+voice_param_guard:
+  enabled: false
+  exempt_devices: []
+  min_samples: 30          # 语音判据最小样本（可调；门槛另含改善幅度+负面率，非仅样本数）
+  min_gap_gain: 0.5        # 段间空窗改善秒数门槛
+  min_sat_gain: 0.3        # 满意度改善门槛（与 gap 改善二选一达标即可）
+  max_hard_neg_rate: 0.2   # bargein/否定强负面率上限，超过否决
+
 # A/B 测试（自进化基础设施）：按设备稳定分桶 + 变体参数覆盖，配合 dialogue_eval 按桶打分。
 # 默认关闭；开启后仅对 B 桶注入覆盖，A 桶保持原样，对照成立。
 ab_test:

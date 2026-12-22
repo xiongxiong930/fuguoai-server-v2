@@ -384,6 +384,7 @@ def build_report(root: str, base_url: str) -> Dict[str, Any]:
     posthoc_on = flag(cfg, "posthoc_verification", "enabled")
     gate_on = flag(cfg, "regression_gate", "enabled")
     erosion_on = flag(cfg, "ability_erosion", "enabled")
+    voice_guard_on = flag(cfg, "voice_param_guard", "enabled")
     guard_snap, posthoc_snap = nextgen["guard"], nextgen["posthoc"]
     gate_snap, erosion_snap = nextgen["gate"], nextgen["erosion"]
     # 红线参数数从配置读（CLI 纯读文件不 import 模块）
@@ -483,6 +484,11 @@ def build_report(root: str, base_url: str) -> Dict[str, Any]:
          "count": erosion_snap["protected_facts"],
          "verdict": "intentionally_off" if not erosion_on
          else verdict(True, erosion_snap["erosion_alerts"], erosion_ok)},
+        {"name": "语音参数落地护栏", "config": "voice_param_guard.enabled", "on": voice_guard_on,
+         "detail": "白名单只含语音参数+改幅上限+设备豁免+人在回路(建议不自动生效)",
+         "count": 1 if os.path.exists(os.path.join(utils, "voice_param_guard.py")) else 0,
+         "verdict": "intentionally_off" if not voice_guard_on
+         else verdict(True, 1, os.path.exists(os.path.join(utils, "voice_param_guard.py")))},
     ]
     return {
         "root": root,
