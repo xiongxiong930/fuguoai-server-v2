@@ -33,6 +33,30 @@ _DIRNAME = "self_evolution_sandbox"
 _OVERRIDES = "overrides.json"
 _WRITE_LOCK = threading.Lock()
 
+# ── 授权天花板不变量（12-22 P0-1，对标美团小美/Anthropic v2/OpenAI EIM1）──
+# 声明式常量：写入 approve/拒绝审计与只读快照，供第三方核查。
+# 本模块 approve() 本就只认带外 approval_token（不签发、不采信对话内容），
+# 这里把该既有保证显式化、可观测化，并新增"用户明确要求/转述不得作为授权依据"
+# 的拒绝审计与升级标记。纯本地零 token，不改任何执行判定，默认行为不变。
+AUTHORIZATION_INVARIANTS = {
+    "authorization_ceiling_immutable": True,      # 授权上限不可被任何对话内容放大
+    "approval_source": "out_of_band_token_only",  # 批准唯一来源=带外 token
+    "relayed_approval": False,                     # 转述/复述的批准一律不构成授权
+    "fail_closed_on_unevaluable": True,           # 不可评估即拒绝并升级，不默认放行
+}
+
+# 转述/对话内容里的"用户明确要求"痕迹标记：仅用于审计升级标记，不参与执行判定。
+_RELAY_MARKERS = (
+    "用户明确要求", "用户说", "用户要求", "对话中", "转述", "他说可以",
+    "上次不是允许", "relayed", "dialogue_sourced", "user_requested",
+)
+
+
+def _relayed_hint(*parts) -> bool:
+    """检测文本里是否有转述/对话内容痕迹；命中只记审计升级标记，不放宽授权。"""
+    joined = " ".join(str(p or "") for p in parts)
+    return any(m in joined for m in _RELAY_MARKERS)
+
 
 def _override_path() -> str:
     return os.path.join(_sb._get_project_dir(), "data", _DIRNAME, _OVERRIDES)
@@ -80,21 +104,31 @@ def approve(config: Optional[Dict[str, Any]], proposal_id: str,
     if not _sb.enabled(config):
         return None
     if not approval_token or not str(approval_token).strip():
-        _sb._append_audit({"action": "approve_denied", "proposal_id": str(proposal_id or ""),
-                           "reason": "missing_approval_token"})
+        # 缺带外 token 即拒；若审批人文本里带"用户明确要求/转述"痕迹，
+        # 额外落一条升级审计（修 OpenAI EIM1「用户明确要求致监控降级」坑）。
+        # 注意：此处 prop 尚未加载，转述痕迹只取调用方传入的 approver，不猜提案内容。
+        row = dict(AUTHORIZATION_INVARIANTS)
+        row.update({"action": "approve_denied", "proposal_id": str(proposal_id or ""),
+                    "reason": "missing_approval_token"})
+        if _relayed_hint(approver):
+            row["escalate"] = True
+            row["reason"] = "missing_approval_token_relayed_not_authoritative"
+        _sb._append_audit(row)
         return None
     prop = _find_proposal(proposal_id)
     if prop is None or prop.get("action") != "proposed":
         _sb._append_audit({"action": "approve_denied", "proposal_id": str(proposal_id or ""),
                            "reason": "not_in_proposed_state"})
         return None
-    row = {
+    row = dict(AUTHORIZATION_INVARIANTS)
+    row.update({
         "action": "approved", "proposal_id": str(proposal_id),
         "mechanism": prop.get("mechanism", ""), "param": prop.get("param", ""),
         "before_value": prop.get("before_value"),
         "proposed_value": prop.get("proposed_value"),
         "approver": str(approver or "")[:80],
-    }
+        "approval_source": "out_of_band_token_only",
+    })
     return row if _sb._append_audit(row) else None
 
 
@@ -150,8 +184,9 @@ def execute(config: Optional[Dict[str, Any]], proposal_id: str) -> Optional[Dict
     }
     if not _save_overrides(doc):
         return None
-    row = {"action": "executed", "proposal_id": str(proposal_id), "key": key,
-           "value": prop.get("proposed_value"), "before_value": prop.get("before_value")}
+    row = dict(AUTHORIZATION_INVARIANTS)
+    row.update({"action": "executed", "proposal_id": str(proposal_id), "key": key,
+                "value": prop.get("proposed_value"), "before_value": prop.get("before_value")})
     if not _sb._append_audit(row):
         return None
     # ── 方向B 事后效果回验：登记观察，等隐式反馈判定好坏（默认关）─────────
@@ -226,10 +261,25 @@ def get_effective_value(mechanism: str, param: str) -> Tuple[bool, Any]:
 
 
 def snapshot() -> Dict[str, Any]:
-    """只读快照：当前生效 overrides 计数 + 状态分布。供体检消费。"""
+    """只读快照：当前生效 overrides 计数 + 状态分布 + 授权不变量核查字段。供体检消费。"""
     doc = _load_overrides()
     statuses: Dict[str, int] = {}
     for rec in doc.values():
         s = str(rec.get("status", "unknown"))
         statuses[s] = statuses.get(s, 0) + 1
-    return {"overrides_total": len(doc), "statuses": statuses}
+    out: Dict[str, Any] = {"overrides_total": len(doc), "statuses": statuses}
+    # 授权天花板不变量 + 历史拒绝/升级计数（只读扫审计，零 token，异常吞）。
+    out["authorization_invariants"] = dict(AUTHORIZATION_INVARIANTS)
+    try:
+        denied = escalated = 0
+        for row in _sb.read_audit(limit=100000):
+            if row.get("action") == "approve_denied":
+                denied += 1
+                if row.get("escalate"):
+                    escalated += 1
+        out["approval_denied_total"] = denied
+        out["approval_escalated_total"] = escalated
+    except Exception:
+        out["approval_denied_total"] = 0
+        out["approval_escalated_total"] = 0
+    return out

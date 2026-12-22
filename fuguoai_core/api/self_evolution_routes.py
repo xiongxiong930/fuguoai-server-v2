@@ -252,11 +252,18 @@ def build_snapshot(device_id, config=None):
         meta = _me.snapshot(cfg)
         mc = _mc.snapshot(cfg)
         counts["execution_overrides"] = tx["overrides_total"]
+        # 授权天花板不变量核查（12-22 P0-1）：只读声明 + 历史拒绝/升级计数。
+        counts["authorization_invariants"] = tx.get("authorization_invariants", {})
+        counts["approval_denied_total"] = tx.get("approval_denied_total", 0)
+        counts["approval_escalated_total"] = tx.get("approval_escalated_total", 0)
         counts["meta_rules_tracked"] = meta["rules_tracked"]
         counts["meta_stale_rules"] = meta["stale_rules"]
         counts["consolidation_enabled"] = 1 if mc["enabled"] else 0
     except Exception:
         counts.setdefault("execution_overrides", 0)
+        counts.setdefault("authorization_invariants", {})
+        counts.setdefault("approval_denied_total", 0)
+        counts.setdefault("approval_escalated_total", 0)
         counts.setdefault("meta_rules_tracked", 0)
         counts.setdefault("meta_stale_rules", 0)
         counts.setdefault("consolidation_enabled", 0)
@@ -337,6 +344,11 @@ def build_snapshot(device_id, config=None):
         {"name": "可信执行环", "on": bool(sandbox_on), "count": counts.get("execution_overrides", 0),
          "verdict": "intentionally_off" if not sandbox_on
          else _verdict(True, counts.get("execution_overrides", 0))},
+        # 授权天花板不变量（12-22 P0-1）：常驻声明，不驱动任何行为；审计可核查。
+        {"name": "授权天花板不可放大", "on": True,
+         "count": counts.get("approval_denied_total", 0),
+         "verdict": "armed_empty" if not counts.get("approval_denied_total", 0) else "ready",
+         "hint": "批准只认带外 token；对话内容/转述不得扩容授权，不可评估即拒并升级。只读核查，不驱动行为"},
         {"name": "元进化(规则审计)", "on": bool(sandbox_on), "count": counts.get("meta_rules_tracked", 0),
          "verdict": "intentionally_off" if not sandbox_on
          else _verdict(True, counts.get("meta_rules_tracked", 0))},
