@@ -365,6 +365,16 @@ class ConnectionHandler:
                     f"应用设备配置覆盖层异常(已忽略): {_ov_err}"
                 )
 
+            # 租户级默认音色（设备覆盖之后、组件初始化之前）：设备无主动音色时
+            # 用 TenantRuntime.tenants.<tid>.default_voice；default 租户/主小程序零影响。
+            try:
+                from fuguoai_core.utils.tenant_voice_overlay import apply_tenant_voice_default
+                apply_tenant_voice_default(self.config, self.device_id)
+            except Exception as _tv_err:
+                self.logger.bind(tag=TAG).warning(
+                    f"应用租户默认音色异常(已忽略): {_tv_err}"
+                )
+
             # AEC 设备指纹建档（自进化①）：device_id 已知后加载上一轮稳态收敛量，
             # 立刻把 barge-in 闸门置 ready，免去冷启动预热。仅读写收敛态字段，不碰音频管线。
             try:

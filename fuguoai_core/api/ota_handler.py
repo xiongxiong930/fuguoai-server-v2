@@ -342,6 +342,10 @@ class OTAHandler(BaseHandler):
 
     # -- 路由入口 ----------------------------------------------------------
     async def handle_post(self, request: web.Request) -> web.Response:
+        # response 必须在 try 外预置：CancelledError 属 BaseException，不被下面的
+        # `except Exception` 捕获；若只在 try/except 里赋值，取消时 finally 访问
+        # 未赋值的 response 会抛 UnboundLocalError，掩盖真正的取消原因。
+        response: Optional[web.Response] = None
         try:
             device_id = request.headers.get("device-id", "")
             if not device_id:
@@ -424,10 +428,15 @@ class OTAHandler(BaseHandler):
                 content_type="application/json",
             )
         finally:
-            self._add_cors_headers(response)
-            return response
+            # 取消时 response 仍为 None：跳过 CORS，让 CancelledError 原样传播。
+            # 绝不在 finally 里 return —— 那会吞掉取消信号。
+            if response is not None:
+                self._add_cors_headers(response)
+        return response
 
     async def handle_get(self, request: web.Request) -> web.Response:
+        # 同 handle_post：response 预置 + finally 不 return，防取消时未赋值/吞信号。
+        response: Optional[web.Response] = None
         try:
             server = self.config.get("server", {})
             local_ip = get_local_ip()
@@ -445,10 +454,13 @@ class OTAHandler(BaseHandler):
             self.logger.bind(tag=LOG).error(f"OTA GET请求异常: {exc}")
             response = web.Response(text="OTA接口异常", content_type="text/plain")
         finally:
-            self._add_cors_headers(response)
-            return response
+            if response is not None:
+                self._add_cors_headers(response)
+        return response
 
     async def handle_download(self, request: web.Request) -> web.StreamResponse:
+        # 统一防御：虽 return 已在 finally 外，但取消时 finally 仍会访问 response。
+        response: Optional[web.StreamResponse] = None
         try:
             rel = request.match_info.get("filename", "")
             if not rel:
@@ -485,10 +497,11 @@ class OTAHandler(BaseHandler):
             self.logger.bind(tag=LOG).error(f"固件下载异常: {exc}")
             response = web.Response(text="download error", status=500)
         finally:
-            try:
-                self._add_cors_headers(response)
-            except Exception:  # noqa: BLE001
-                pass
+            if response is not None:
+                try:
+                    self._add_cors_headers(response)
+                except Exception:  # noqa: BLE001
+                    pass
         return response
 
     @staticmethod

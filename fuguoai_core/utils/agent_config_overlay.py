@@ -7,7 +7,8 @@
 - **零热切**：仅连接建立时生效，不打断进行中的对话，无需 docker restart。
 - **失败回落**：任何异常都原样返回 config，绝不中断连接（风险登记：T18 回归）。
 - **量纲转换**：speed/volume 是 0.5–2.0 / 0.0–1.0 的语义值，由各 TTS provider 参数
-  适配器转成对应 config 键（整数/小数），不预格式化成字符串。
+  适配器转成对应 config 键（整数/小数），不预格式化成字符串。腾讯系 speed 是倍率，
+  必须经 tencent_speed_from_ratio() 换成官方档位 [-2,6]；直接透传会被当 1.2x。
 - 与既有 `read_config_from_api` 推送式热更新互不冲突：本函数仅在连接建立时 merge 一次，
   若未来要「改完立即生效」，应复用既有 `update_config` 推送通道，而非在此另造。
 """
@@ -17,6 +18,41 @@ from fuguoai_core.utils.agent_config_store import get_agent_config_store
 
 TAG = "agent_config_overlay"
 logger = logging.getLogger(TAG)
+
+
+# ── 设备级 speed 倍率 → 腾讯 Speed 档位 ────────────────────────────
+# 设备 agent_config.speed 是倍率语义（0.5–2.0，1.0=原速，见 api/agent_config_routes.py
+# 的 _SPEED_MIN/_SPEED_MAX）；腾讯官方 Speed 是档位语义 [-2,6]，映射点：
+#   -2→0.6x / -1→0.8x / 0→1.0x / 1→1.2x / 2→1.5x / 6→2.5x
+# 官方允许 2 位小数，故档位连续；映射点之间分段线性插值，点外钳到端点。
+# 历史 bug：这里曾把倍率 1.0 直接透传，腾讯当成档位 1（=1.2x），导致同固件
+# 两板语速差 20%。此换算只作用于设备级覆盖层；角色档案 per-call speed 与全局
+# config.speed 本就是档位原值，不经过这里（见 tencent.py::_norm_speed）。
+_TENCENT_SPEED_RATIO_POINTS = (
+    (0.6, -2.0),
+    (0.8, -1.0),
+    (1.0, 0.0),
+    (1.2, 1.0),
+    (1.5, 2.0),
+    (2.5, 6.0),
+)
+
+
+def tencent_speed_from_ratio(speed) -> float:
+    """设备倍率 → 腾讯档位。非法/None 回落 0（常速），绝不送猜测值。"""
+    try:
+        r = float(speed)
+    except (TypeError, ValueError):
+        return 0.0
+    pts = _TENCENT_SPEED_RATIO_POINTS
+    if r <= pts[0][0]:
+        return pts[0][1]
+    if r >= pts[-1][0]:
+        return pts[-1][1]
+    for (ra, la), (rb, lb) in zip(pts, pts[1:]):
+        if ra <= r <= rb:
+            return round(la + (lb - la) * (r - ra) / (rb - ra), 2)
+    return 0.0
 
 
 def _tts_params(provider: str, speed, volume) -> dict:
@@ -42,7 +78,8 @@ def _tts_params(provider: str, speed, volume) -> dict:
     if provider in ("TencentTTS", "TencentCloudTTS", "CosyVoice"):
         out = {}
         if speed is not None:
-            out["speed"] = round(float(speed), 2)               # 0.5–2.0 透传
+            # 设备倍率 → 腾讯档位（1.0→0，不是被当 1.2x 的 1.0）
+            out["speed"] = tencent_speed_from_ratio(speed)
         if volume is not None:
             out["volume"] = round(volume * 10, 2)               # 0–10
         return out

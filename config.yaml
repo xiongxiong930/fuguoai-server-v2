@@ -593,8 +593,23 @@ BrandKB:
 
 # 租户运行时配置：小程序通用壳按 AppID 拉品牌资源，新增客户不改代码包。
 TenantRuntime:
+  # 两层关系：platforms（平台/我们直接租户，如 zhenpinhui）→ tenants（平台名下客户，
+  # 如 hepingli）。平台不承载设备/知识库/音色，只做客户分组 + 小程序外壳归属；
+  # 设备归属/知识库/音色仍认 tenants.<tid>。
+  # default_client：appid 映射到平台时，/tenant/config?appid= 兜底到该客户租户。
+  platforms: {}
+  # 例：
+  #   zhenpinhui:
+  #     platform_name: 甄品汇
+  #     appid: wxde8f4115a5dd4149
+  #     default_client: hepingli
+  # tenants.<tid>.platform 标记归属平台；/tenant/list?platform=zhenpinhui 只列该平台客户。
   appid_map: {}
   tenants: {}
+  # 租户级默认音色：tenants.<tid>.default_voice 可选。设备无显式音色覆盖时，
+  # 连接建立时按该值覆盖 TTS.<provider>.voice（仅当音色属于当前 provider 合法列表）。
+  # 设备级覆盖 > 租户默认 > 全局 TTS.<provider>.voice；default 租户/主小程序零影响。
+  # 例：hepingli 配 default_voice: '402002'（云大围），新和平里设备默认磁性男声。
 
 # 家庭客观事实知识库（FamilyRAG，维度⑤）：对话自动抽取家庭成员/宠物/习惯/日程等客观事实，
 # 真语义检索注入对话。embedding 用本地 bge-small-zh-v1.5（离线隐私，与 TourismKB/BrandKB 同款）；
