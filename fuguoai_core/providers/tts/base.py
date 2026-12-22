@@ -721,6 +721,34 @@ class TTSProviderBase(ABC):
         )
 
     # 默认非流式；流式请在子类重写。
+    def _observe_segment_gap(self):
+        """观测相邻两段文本交付合成的间隔（秒）。
+
+        这是 TTS 卡顿的后端可观测信号：设备侧 chunk 间隔主要来自合成线程
+        等文本攒够，而非合成耗时。首段只记基准、不产生观测；新一轮由
+        FIRST 分支的 _tts_first_seg_mark_done 重置，避免跨轮误算。
+
+        全程吞异常，绝不因埋点中断 TTS 热路径。
+        """
+        try:
+            now = time.monotonic()
+            prev = getattr(self, "_tts_last_seg_deliver_ts", None)
+            self._tts_last_seg_deliver_ts = now
+            if prev is None or not getattr(self, "_tts_first_seg_mark_done", False):
+                return
+            gap = now - prev
+            if gap < 0 or gap > 60:  # 异常值/跨轮残留，丢弃
+                return
+            from fuguoai_core.utils.metrics import METRICS
+
+            METRICS.observe(
+                "fuguoai_tts_segment_gap_seconds",
+                gap,
+                help_text="TTS 相邻分段文本交付合成间隔(秒)，反映攒字空窗",
+            )
+        except Exception:
+            pass
+
     def tts_text_priority_thread(self):
         while not self.conn.stop_event.is_set():
             try:
@@ -749,6 +777,8 @@ class TTSProviderBase(ABC):
                     self._tts_turn_failed = False
                     self._released_tts_sentences = set()
                     self._tts_first_seg_mark_done = False
+                    # 段间空窗观测：每轮重置上一段时间戳，避免跨轮误算间隔
+                    self._tts_last_seg_deliver_ts = None
                 elif ContentType.TEXT == message.content_type:
                     self.tts_text_buff.append(message.content_detail)
                     # 循环抽取分段：单条 MIDDLE 可能携带大量文本，需全抽避免滞留。
@@ -769,6 +799,10 @@ class TTSProviderBase(ABC):
                                 logger.bind(tag=TAG).info(
                                     f"TTS首段合成起点延迟: {time.monotonic() - mark:.3f}s"
                                 )
+                        # 段间空窗观测：相邻两段"文本交付合成"的间隔，直接反映
+                        # 合成线程等文本攒够的时长（合成本身约0.3s，间隔主要是攒字等待）。
+                        # 首段只记基准不观测；每轮 FIRST 由 _tts_first_seg_mark_done 重置。
+                        self._observe_segment_gap()
                         self.to_tts_stream(segment_text, opus_handler=self.handle_opus)
                 elif ContentType.FILE == message.content_type:
                     self._process_remaining_text_stream(opus_handler=self.handle_opus)
