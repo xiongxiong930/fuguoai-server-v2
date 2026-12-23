@@ -177,3 +177,105 @@ def test_snapshot_shape():
     assert s["enabled"] is True
     assert "tts_segment_min_chars" in s["whitelist"]
     assert "proposals" in s and "applied" in s
+
+
+# ---------- 只读接线（变化驱动，人在回路） ----------
+def _reset_windows(monkeypatch):
+    monkeypatch.setattr(G, "_WINDOWS", {})
+
+
+def test_feedback_proposal_disabled_no_state(monkeypatch):
+    _reset_windows(monkeypatch)
+    conn = types.SimpleNamespace(_tts_turn_max_gap=1.0)
+    assert G.maybe_propose_from_feedback(_off(), "dev-a", 3.0, [], conn) is None
+    assert G._WINDOWS == {}
+
+
+def test_feedback_proposal_steady_state_no_noise(monkeypatch):
+    _reset_windows(monkeypatch)
+    monkeypatch.setattr(G, "_append", lambda e: True)
+    cfg = _on(min_samples=10)
+    conn = types.SimpleNamespace(_tts_turn_max_gap=0.5)
+    for i in range(40):
+        assert G.maybe_propose_from_feedback(cfg, "dev-steady", 3.0, [], conn) is None
+
+
+def test_feedback_proposal_change_triggered_audited(monkeypatch):
+    _reset_windows(monkeypatch)
+    captured = []
+    monkeypatch.setattr(G, "_append", lambda e: captured.append(e) or True)
+    cfg = _on(min_samples=10)
+    cfg["tts_segment_min_chars"] = 20
+    # 变化前：30 字 / 段间隔 3.5s / 满意度 2.5
+    old_cfg = dict(cfg)
+    old_cfg["tts_segment_min_chars"] = 30
+    conn_old = types.SimpleNamespace(_tts_turn_max_gap=3.5)
+    for _ in range(12):
+        G.maybe_propose_from_feedback(old_cfg, "dev-ab", 2.5, [], conn_old)
+    # 变化后：20 字 / 段间隔 1.0s / 满意度 3.5
+    conn_new = types.SimpleNamespace(_tts_turn_max_gap=1.0)
+    rec = None
+    for _ in range(12):
+        rec = G.maybe_propose_from_feedback(cfg, "dev-ab", 3.5, [], conn_new)
+    assert rec is not None
+    assert rec["status"] == "proposed_pending_human"
+    assert rec["param"] == "tts_segment_min_chars"
+    assert rec["current_value"] == 20 and rec["proposed_value"] == 10
+    assert rec["gap_gain"] > 2.0 and rec["sat_gain"] > 0.9
+    assert captured and captured[-1]["action"] == "proposed"
+    # 只读：绝不写实例属性
+    assert not hasattr(conn_new, "tts_segment_min_chars") or conn_new.tts_segment_min_chars == 1.0
+
+
+def test_feedback_proposal_high_neg_veto(monkeypatch):
+    _reset_windows(monkeypatch)
+    monkeypatch.setattr(G, "_append", lambda e: True)
+    cfg = _on(min_samples=10)
+    cfg["tts_segment_min_chars"] = 20
+    old_cfg = dict(cfg)
+    old_cfg["tts_segment_min_chars"] = 30
+    conn_old = types.SimpleNamespace(_tts_turn_max_gap=3.5)
+    for _ in range(12):
+        G.maybe_propose_from_feedback(old_cfg, "dev-neg", 2.5, [], conn_old)
+    conn_new = types.SimpleNamespace(_tts_turn_max_gap=1.0)
+    rec = None
+    for _ in range(12):
+        rec = G.maybe_propose_from_feedback(cfg, "dev-neg", 3.5, ["bargein"], conn_new)
+    assert rec is None
+
+
+def test_feedback_proposal_exempt_device(monkeypatch):
+    _reset_windows(monkeypatch)
+    cfg = _on(exempt_devices=["dev-vip"])
+    conn = types.SimpleNamespace(_tts_turn_max_gap=1.0)
+    assert G.maybe_propose_from_feedback(cfg, "dev-vip", 3.0, [], conn) is None
+    assert G._WINDOWS == {}
+
+
+def test_feedback_proposal_step_bounded(monkeypatch):
+    _reset_windows(monkeypatch)
+    monkeypatch.setattr(G, "_append", lambda e: True)
+    cfg = _on(min_samples=10)
+    cfg["tts_segment_min_chars"] = 20
+    old_cfg = dict(cfg)
+    old_cfg["tts_segment_min_chars"] = 60
+    conn_old = types.SimpleNamespace(_tts_turn_max_gap=3.5)
+    for _ in range(12):
+        G.maybe_propose_from_feedback(old_cfg, "dev-step", 2.5, [], conn_old)
+    conn_new = types.SimpleNamespace(_tts_turn_max_gap=1.0)
+    rec = None
+    for _ in range(12):
+        rec = G.maybe_propose_from_feedback(cfg, "dev-step", 3.5, [], conn_new)
+    assert rec is not None
+    assert abs(rec["proposed_value"] - rec["current_value"]) <= 10.0
+
+
+def test_zero_hard_neg_rate_not_vetoed(monkeypatch):
+    """0.0 是合法零负面率，不得被 `or 1.0` 误判为缺省而否决。"""
+    monkeypatch.setattr(G, "_append", lambda e: True)
+    rec = G.check_and_propose(
+        _on(min_samples=10), "tts_segment_min_chars", 10, 20,
+        {"samples": 30, "gap_before": 3.0, "gap_after": 1.0, "hard_neg_rate": 0.0},
+    )
+    assert rec is not None and rec["status"] == "proposed_pending_human"
+    assert rec["hard_neg_rate"] == 0.0

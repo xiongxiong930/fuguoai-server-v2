@@ -669,6 +669,8 @@ voice_param_guard:
   min_gap_gain: 0.5        # 段间空窗改善秒数门槛
   min_sat_gain: 0.3        # 满意度改善门槛（与 gap 改善二选一达标即可）
   max_hard_neg_rate: 0.2   # bargein/否定强负面率上限，超过否决
+  # 只读接线：隐式反馈后台线程调用 maybe_propose_from_feedback，变化驱动产出
+  # proposed_pending_human 建议与审计；绝不自动调用 write_instance_attrs（人在回路）。
 
 # A/B 测试（自进化基础设施）：按设备稳定分桶 + 变体参数覆盖，配合 dialogue_eval 按桶打分。
 # 默认关闭；开启后仅对 B 桶注入覆盖，A 桶保持原样，对照成立。
@@ -717,6 +719,12 @@ implicit_feedback:
   repeat_penalty: 1.2       # 重问扣分
   negation_penalty: 1.2     # 否定/不满词扣分
   positive_bonus: 0.8       # 确认/满意词加分
+  # 卡顿负向信号（默认关）：取本轮 _tts_turn_max_gap，>= gap_threshold 时记 stutter 负分，
+  # 让 loop 能"看见"攒字空窗；不改任何 TTS 参数、零 token。
+  stutter_signal:
+    enabled: false
+    gap_threshold: 2.0
+    penalty: 1.2
 
 # 全局经验聚合层（P4 自进化）：跨设备隐式负反馈 → 只读话术修正建议。
 # 采集: 隐式反馈后台线程把事件追加 data/global_experience/events.jsonl（默认关）。

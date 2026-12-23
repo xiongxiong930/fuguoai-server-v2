@@ -208,7 +208,10 @@ def check_and_propose(config: Optional[Dict[str, Any]], param: str, proposed_val
         samples = int(stats.get("samples", 0) or 0)
         if samples < min_samples:
             return None
-        neg = float(stats.get("hard_neg_rate", 1.0) or 1.0)
+        try:
+            neg = float(stats.get("hard_neg_rate", 1.0))
+        except (TypeError, ValueError):
+            return None
         if neg > max_neg:
             return None
 
@@ -234,6 +237,112 @@ def check_and_propose(config: Optional[Dict[str, Any]], param: str, proposed_val
         }
         _append(rec)
         return rec
+    except Exception:
+        return None
+
+
+_WINDOW_LIMIT = 60          # 每设备最多保留 60 轮反馈（有界内存）
+_MAX_TRACKED_DEVICES = 200  # 最多跟踪 200 台设备
+_WINDOWS: Dict[str, List[Dict[str, Any]]] = {}
+_PROPOSE_PARAM = "tts_segment_min_chars"
+
+
+def _current_param(config: Optional[Dict[str, Any]], conn: Any = None) -> Optional[float]:
+    """取当前生效的 tts_segment_min_chars（配置真值优先，连接实例兜底）。"""
+    try:
+        raw = (config or {}).get(_PROPOSE_PARAM)
+        if raw is None and conn is not None:
+            raw = getattr(conn, _PROPOSE_PARAM, None)
+        return float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _mean(vals: List[float]) -> Optional[float]:
+    vals = [v for v in vals if v is not None]
+    return (sum(vals) / len(vals)) if vals else None
+
+
+def maybe_propose_from_feedback(config: Optional[Dict[str, Any]], device_id: str,
+                                score_val: Any, names: Optional[List[str]],
+                                conn: Any = None) -> Optional[Dict[str, Any]]:
+    """只读接线：由隐式反馈后台线程驱动，产出"建议+审计"，绝不自动落地。
+
+    变化驱动（change-triggered）：只有滚动窗口内观察到 ``tts_segment_min_chars``
+    真实发生过变化，才把变化前/后的样本分别作为 before/after 交给
+    ``check_and_propose`` 判据。稳态无变化时恒返回 None——避免把噪声当进化信号。
+    达标也只写 ``data/voice_param_guard/audit.jsonl`` 的
+    ``proposed_pending_human``；本函数绝不调用 write_instance_attrs、
+    绝不改 config/DB/实例属性。默认关时零状态、零行为变化。
+    """
+    if not enabled(config):
+        return None
+    dev = str(device_id or "")
+    if dev and dev in exempt_devices(config):
+        return None
+    try:
+        cur = _current_param(config, conn)
+        gap = None
+        if conn is not None:
+            raw = getattr(conn, "_tts_turn_max_gap", None)
+            if raw is not None:
+                g = float(raw)
+                if 0 <= g <= 60:
+                    gap = g
+        hard = any(n in ("bargein", "negation", "stutter") for n in (names or []))
+        sample = {
+            "score": float(score_val),
+            "gap": gap,
+            "hard": hard,
+            "param": cur,
+        }
+        with _LOCK:
+            w = _WINDOWS.setdefault(dev, [])
+            w.append(sample)
+            del w[:-_WINDOW_LIMIT]
+            if len(_WINDOWS) > _MAX_TRACKED_DEVICES:
+                _WINDOWS.pop(next(iter(_WINDOWS)))
+            snap = list(w)
+
+        # 找窗口内最后一次参数变化：before=旧值轮次，after=新值轮次
+        if cur is None or len(snap) < 4:
+            return None
+        split = None
+        for i in range(len(snap) - 1, 0, -1):
+            if snap[i - 1]["param"] is not None and snap[i]["param"] != cur:
+                split = i
+                break
+            if snap[i - 1]["param"] is None and snap[i]["param"] is not None:
+                split = i
+                break
+        if split is None or split >= len(snap):
+            return None
+        before, after = snap[:split], snap[split:]
+        min_samples = int(_cfg(config).get("min_samples", 30))
+        if len(before) < max(5, min_samples // 3) or len(after) < max(5, min_samples // 3):
+            return None
+        prev = before[-1]["param"] if before[-1]["param"] is not None else before[0]["param"]
+        if prev is None or abs(prev - cur) < 1e-6:
+            return None
+
+        stats: Dict[str, Any] = {
+            "samples": len(before) + len(after),
+            "hard_neg_rate": sum(1 for s in after if s["hard"]) / len(after),
+        }
+        gap_before = _mean([s["gap"] for s in before])
+        gap_after = _mean([s["gap"] for s in after])
+        sat_before = _mean([s["score"] for s in before])
+        sat_after = _mean([s["score"] for s in after])
+        if gap_before is not None and gap_after is not None:
+            stats["gap_before"], stats["gap_after"] = gap_before, gap_after
+        if sat_before is not None and sat_after is not None:
+            stats["satisfaction_before"], stats["satisfaction_after"] = sat_before, sat_after
+
+        # 沿已观察到改善的方向再走一小步（受 WHITELIST max_step 与判据约束）
+        _lo, _hi, step = WHITELIST[_PROPOSE_PARAM]
+        delta = max(-step, min(step, cur - prev))
+        proposed = cur + delta
+        return check_and_propose(config, _PROPOSE_PARAM, proposed, cur, stats, dev)
     except Exception:
         return None
 

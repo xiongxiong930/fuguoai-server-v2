@@ -208,8 +208,8 @@ def resolve_voice(text: str, provider: str = "AliyunTTS") -> Tuple[str, str]:
     # 3) 腾讯设备：明确告知不支持方言切换，并给出本 provider 的真实候选。
     if provider == "TencentTTS":
         hint = (
-            "可以说云小团、云大围、云嘉和、云小璇、云雅琴、云小朵、云小洋、"
-            "云晓芙、男生、女生"
+            "可以说云小团、云大围、云大川、云小天、云嘉和、云小璇、云雅琴、"
+            "云小朵、云小洋、云晓芙、男生、女生"
         )
         tencent_dialects = _DIALECT_TO_VOICE.keys() | {"北京话", "天津话", "武汉话", "上海话"}
         for d in tencent_dialects:

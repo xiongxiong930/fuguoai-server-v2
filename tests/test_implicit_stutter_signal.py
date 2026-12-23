@@ -102,3 +102,45 @@ def test_bad_config_safe(monkeypatch):
     }}
     _run(monkeypatch, cfg, _conn(5.0), captured)
     assert captured  # 仍完成结算，未抛异常
+
+
+def test_voice_guard_wiring_readonly(monkeypatch):
+    """_consume 接线只读建议；护栏抛异常也不影响隐式反馈结算。"""
+    from fuguoai_core.utils import voice_param_guard as G
+    captured_signals = []
+    called = []
+    orig_consume = IF._consume
+
+    def fake_consume(c, cfg, bucket, dev, score, names, q):
+        captured_signals.append((score, names))
+        orig_consume(c, cfg, bucket, dev, score, names, q)
+
+    monkeypatch.setattr(IF, "_consume", fake_consume)
+    monkeypatch.setattr(IF, "_EXECUTOR", _InlineExecutor())
+    monkeypatch.setattr(G, "maybe_propose_from_feedback",
+                        lambda *a, **k: called.append((a, k)) or None)
+    cfg = {"implicit_feedback": {"enabled": True, "feed_neutral": True}}
+    IF.on_new_user_turn(_conn(0.0), "测试", cfg)
+    assert captured_signals and called
+    assert called[0][0][0] == cfg and called[0][0][1] == "dev1"
+
+
+def test_voice_guard_wiring_exception_swallowed(monkeypatch):
+    """护栏异常被吞，隐式反馈消费不中断。"""
+    from fuguoai_core.utils import voice_param_guard as G
+    captured_signals = []
+    orig_consume = IF._consume
+
+    def fake_consume(c, cfg, bucket, dev, score, names, q):
+        captured_signals.append((score, names))
+        orig_consume(c, cfg, bucket, dev, score, names, q)
+
+    def boom(*a, **k):
+        raise RuntimeError("guard broken")
+
+    monkeypatch.setattr(IF, "_consume", fake_consume)
+    monkeypatch.setattr(IF, "_EXECUTOR", _InlineExecutor())
+    monkeypatch.setattr(G, "maybe_propose_from_feedback", boom)
+    cfg = {"implicit_feedback": {"enabled": True, "feed_neutral": True}}
+    IF.on_new_user_turn(_conn(0.0), "测试", cfg)
+    assert captured_signals

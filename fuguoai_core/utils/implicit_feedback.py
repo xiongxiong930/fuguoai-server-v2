@@ -268,6 +268,15 @@ def _consume(conn, config, bucket, dev, score_val, names, q):
     except Exception:
         pass
 
+    # ── 语音参数只读建议接线（档 A）：变化驱动，达标只产 proposed_pending_human 审计，
+    #    绝不调用 write_instance_attrs / 不改 config/DB；受 voice_param_guard.enabled 门控
+    #    （默认关）、零 token、异常全吞。
+    try:
+        from fuguoai_core.utils import voice_param_guard as _vpg
+        _vpg.maybe_propose_from_feedback(config, dev, score_val, names, conn)
+    except Exception:
+        pass
+
     try:
         conn.logger.bind(tag=TAG).info(
             f"[IMPLICIT] bucket={bucket} score={score_val:.2f} signals={names} q='{(q or '')[:40]}'"
